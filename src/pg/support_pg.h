@@ -150,8 +150,6 @@ typedef struct PrismOptions
 } PrismOptions;
 
 #define PRISM_DEFAULT_FAN_OUT 32
-#define PRISM_MIN_FAN_OUT	  2
-#define PRISM_MAX_FAN_OUT	  255
 
 #define PRISM_DEFAULT_NLIST 0
 #define PRISM_MIN_NLIST		0

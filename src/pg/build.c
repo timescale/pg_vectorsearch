@@ -916,178 +916,53 @@ do_serial_build(
 	km_opts.algorithm	  = KMEANS_ALGO_LLOYD;
 	km_opts.nredo		  = p->kmeans_nredo;
 
-	/*
-	 * Plan pass: cluster the sample once and discover the tree shape (leaf
-	 * count, depth, centroid page count, leaf-centroid mean) without
-	 * writing. Each node's clustering is recorded in a spillable blob store
-	 * (BufFile-backed, so the resident cost stays one node) and the write
-	 * pass below replays it instead of running k-means again -- the same
-	 * single-clustering shape as the parallel build's subtree store.
-	 * target_nlist (not the resolved leaf count) drives both passes.
-	 */
+	const PrismBuildConfig config = {
+			.dim			 = dim,
+			.metric			 = p->metric,
+			.centroid_format = p->centroid_format,
+			.nlist			 = target_nlist,
+			.fan_out		 = p->fan_out,
+			.fastscan		 = p->fastscan,
+			.ref_format		 = p->ref_format,
+	};
 	prism_build_report_phase(bs->prog, PRISM_BUILD_PHASE_KMEANS);
-	PrismBlobStore	   *node_store = prism_pbuild_blobstore_begin();
-	PrismStreamTreePlan plan;
-	if (!prism_routing_tree_plan(
-				bs->samples,
-				(uint32_t)bs->nsamples,
-				dim,
-				target_nlist,
-				p->fan_out,
-				p->metric,
-				p->centroid_format,
-				p->ref_format,
-				&km_opts,
-				node_store,
-				&plan))
+	PrismSerialTree tree;
+	if (!prism_serial_tree_plan(
+				&tree, &config, bs->samples, (uint32_t)bs->nsamples, &km_opts))
 		ereport(ERROR,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("hierarchical k-means failed")));
-	prism_pbuild_blobstore_rewind(node_store);
 
-	uint32_t nlist	 = plan.nleaves;
-	bs->params.nlist = nlist;
-
-	/*
-	 * Re-center the encoder on the leaf-centroid mean the plan pass reported
-	 * (the write pass reproduces the identical tree). The in-RAM-tree build
-	 * centers on the mean of the leaf centroids, not the per-vector sample
-	 * mean, and the quantization quality of every centroid and posting code
-	 * depends on this anchor.
-	 */
-	/* The streamed pages encode against the leaf-centroid mean the plan
-	 * pass accumulated. */
-	const size_t vec_nbytes = (size_t)dim * sizeof(float);
-
-	float *global_mean = palloc(vec_nbytes);
-	memcpy(global_mean, plan.leaf_mean, vec_nbytes);
-	if (p->metric == DISTANCE_COSINE)
-		vs_l2_normalize(global_mean, dim);
-	vs_free(plan.leaf_mean);
-	plan.leaf_mean = NULL;
+	uint32_t nlist			  = tree.plan.nleaves;
+	bs->params.nlist		  = nlist;
+	float	   *global_mean	  = tree.plan.leaf_mean;
+	BlockNumber first_posting = tree.first_posting;
 
 	prism_build_report_phase(bs->prog, PRISM_BUILD_PHASE_SETUP);
 	RaBitQParams *rq_params = vs_rabitq_create(dim, rabitq_seed);
+	if (rq_params == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("RaBitQ parameter initialization failed")));
+	prism_build_reserve_layout(storage, tree.layout_end);
 
-	/* Centroid area is [first_centroid, first_posting); block 0 is metadata,
-	 * followed by the mean's reference pages when it does not fit there. */
-	BlockNumber first_centroid = prism_first_centroid_blkno(dim);
-	BlockNumber first_posting  = first_centroid + plan.centroid_pages;
-
-	/*
-	 * Head blocks are formula-derived (prism_leaf_head_blkno): a contiguous
-	 * head region of nlist heads at a fixed stride. Pre-extend the relation to
-	 * cover metadata + centroid + head region so the streaming write can place
-	 * centroids at reserved blocks and each leaf's head page already exists
-	 * when the write pass emits it; continuation pages are appended past the
-	 * head region during prism_posting_build_lists. No O(nlist) reserve
-	 * arrays.
-	 */
-	prism_build_reserve_layout(
-			storage,
-			prism_leaf_head_blkno(
-					first_posting,
-					nlist,
-					prism_posting_reference_pages(dim, p->ref_format)));
-
-	/*
-	 * Write pass: stream the centroid pages (reserved blocks, post-order, root
-	 * last) and, per leaf, its head page carrying pt_centroid. Both build and
-	 * query then route page-backed over these centroid pages; the metadata
-	 * page is written after the scan, when the tuple count is final.
-	 */
 	prism_build_report_phase(bs->prog, PRISM_BUILD_PHASE_CENTROID);
-
-	/* Exact internal-centroid collection for the build descent (see
-	 * PrismExactCentroidCollector in index_build.h). */
-	PrismExactCentroidCollector	 exact_centroids = {0};
-	PrismExactCentroidCollector *collector =
-			prism_exact_centroid_enabled(plan.nlevels, p->centroid_format)
-					? &exact_centroids
-					: NULL;
-	if (collector != NULL)
-		prism_exact_centroid_collector_init(
-				collector,
-				dim,
-				p->centroid_format,
-				first_centroid,
-				plan.centroid_pages,
-				prism_exact_centroid_budget((uint64_t)maintenance_work_mem),
-				prism_exact_centroid_expected_slots(p->nlist, p->fan_out));
-
-	PrismHeadWriteCtx headctx;
-	prism_head_write_ctx_init(
-			&headctx,
-			storage,
-			rq_params,
-			dim,
-			p->fastscan,
-			p->ref_format,
-			first_posting);
-	BlockNumber root = prism_routing_tree_write(
-			storage,
-			(uint32_t)bs->nsamples,
-			dim,
-			p->metric,
-			target_nlist,
-			p->fan_out,
-			p->centroid_format,
-			p->ref_format,
-			rq_params,
-			global_mean,
-			node_store,
-			first_posting,
-			first_centroid,
-			prism_write_leaf_head,
-			&headctx,
-			collector);
-	prism_pbuild_blobstore_end(node_store);
-	prism_head_write_ctx_cleanup(&headctx);
-	pfree(bs->samples);
-	bs->samples = NULL;
-	if (root == InvalidBlockNumber)
+	if (!prism_serial_tree_write(
+				&tree, storage, rq_params, (uint64_t)maintenance_work_mem))
 		ereport(ERROR,
 				(errcode(ERRCODE_INTERNAL_ERROR),
 				 errmsg("streaming centroid write failed")));
+	pfree(bs->samples);
+	bs->samples = NULL;
 
-	/*
-	 * Page-backed routing: build a PrismIndexBase from the just-written index
-	 * so the scan routes each row exactly as the query/insert do
-	 * (prism_query_route over the centroid pages). Assignment uses no in-RAM
-	 * tree. The base is stack-local but outlives the scan (all within this
-	 * function); qs holds it by pointer until prism_query_state_cleanup below.
-	 */
 	PrismIndexBase idx_base;
-	/* Route the build for accuracy, not query speed: the build-time routing
-	 * constants rather than the query-tuned GUCs (see PRISM_BUILD_CENTROID_*
-	 * in posting_build.h). */
-	prism_build_router_base_init(
+	prism_serial_tree_init_router(
+			&tree,
 			&idx_base,
-			rq_params,
 			storage,
-			dim,
-			(uint8_t)plan.nlevels,
-			root,
-			p->metric,
-			p->centroid_format,
-			prism_fastscan_bits,
-			PRISM_BUILD_CENTROID_ERROR_SCALE,
-			PRISM_BUILD_CENTROID_BEAM_SCALE,
-			bs->params.fan_out,
-			nlist,
+			rq_params,
 			rabitq_seed,
-			global_mean,
-			palloc(vec_nbytes));
-	idx_base.ref_format = p->ref_format;
-	/* Build-only accuracy hook: score the internal tree levels against the
-	 * exact centroids collected during the streaming write (the query and
-	 * insert paths never set this; see PrismExactInternalCentroids). */
-	PrismExactInternalCentroids exact_view;
-	if (collector != NULL)
-	{
-		prism_exact_centroid_view(collector, &exact_view);
-		idx_base.exact_internal = &exact_view;
-	}
+			prism_fastscan_bits);
 	prism_query_state_init(&bs->qs, &idx_base, 1, PRISM_SECONDARY_TOPK);
 
 	/*
@@ -1208,8 +1083,7 @@ do_serial_build(
 	bs->soar_dupes = bs->route.soar_dupes;
 	prism_build_route_ctx_cleanup(&bs->route);
 	prism_query_state_cleanup(&bs->qs);
-	if (collector != NULL)
-		prism_exact_centroid_collector_cleanup(collector);
+	prism_serial_tree_cleanup(&tree);
 
 	elog(LOG,
 		 "prism: serial build scan %.1fms, "
@@ -1225,11 +1099,11 @@ do_serial_build(
 	write_meta_page(
 			storage,
 			dim,
-			(uint8_t)plan.nlevels,
+			(uint8_t)tree.plan.nlevels,
 			(uint8_t)p->fan_out,
-			root,
+			tree.root,
 			first_posting,
-			plan.centroid_pages,
+			tree.plan.centroid_pages,
 			nlist,
 			p->centroid_format,
 			p->metric,
@@ -1238,7 +1112,7 @@ do_serial_build(
 			p->ref_format,
 			global_mean);
 	*out_nlist		  = nlist;
-	*out_tree_nlevels = (uint8_t)plan.nlevels;
+	*out_tree_nlevels = (uint8_t)tree.plan.nlevels;
 	*out_global_mean  = global_mean;
 	*out_heap_tuples  = heap_tuples;
 	*out_indtuples	  = bs->indtuples;

@@ -145,3 +145,32 @@ TEST(sort_seam_empty)
 			"an empty sort yields no entries");
 	prism_pbuild_sort_end(lead);
 }
+
+TEST(serial_sort_without_shared_region)
+{
+	const uint32_t keys[] = {2, 0, 1, 0};
+	PrismSorter	  *sort	  = prism_pbuild_sort_begin(
+			NULL, NULL, 0, 0, true, sizeof(uint32_t), 0);
+
+	for (uint32_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		prism_pbuild_sort_put(sort, keys[i], &i);
+	prism_pbuild_sort_performsort(sort);
+
+	uint32_t	prev = 0;
+	unsigned	seen = 0;
+	uint32_t	cluster;
+	const void *entry;
+	while (prism_pbuild_sort_getnext(sort, &cluster, &entry))
+	{
+		uint32_t id;
+		memcpy(&id, entry, sizeof(id));
+		ASSERT_TRUE(id < sizeof(keys) / sizeof(keys[0]), "payload in range");
+		ASSERT_FALSE(seen & (1u << id), "payload returned once");
+		ASSERT_EQ(keys[id], cluster, "payload stays with its cluster");
+		ASSERT_TRUE(cluster >= prev, "entries ordered by cluster");
+		seen |= 1u << id;
+		prev = cluster;
+	}
+	ASSERT_EQ(0xfu, seen, "all entries returned");
+	prism_pbuild_sort_end(sort);
+}

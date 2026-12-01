@@ -36,6 +36,7 @@
 #include "index/posting_build.h"
 #include "index/posting_convert.h"
 #include "index/posting_page.h"
+#include "index/query_scan.h"
 #include "quant/rabitq.h"
 #include "standalone/index.h"
 
@@ -82,22 +83,29 @@ aps_write_page(VsStorage *self, BlockNumber blkno)
 	return s->pages + (size_t)blkno * BLCKSZ;
 }
 
+/* Caller holds alloc_mutex. */
+static void
+aps_grow(ArrayPageStorage *s, uint32_t needed)
+{
+	VsMemCtx previous = vs_memctx_switch(s->memctx);
+	uint32_t capacity = s->page_cap * 2;
+	if (capacity < needed)
+		capacity = needed;
+	s->pages = arena_grow(
+			s->pages, (size_t)s->page_cap * BLCKSZ, (size_t)capacity * BLCKSZ);
+	s->page_cap = capacity;
+	if (s->scan_page_base != NULL)
+		*s->scan_page_base = s->pages;
+	vs_memctx_switch(previous);
+}
+
 static Page
 aps_new_page(VsStorage *self, BlockNumber *blkno_out)
 {
 	ArrayPageStorage *s = (ArrayPageStorage *)self;
 	pthread_mutex_lock(&s->alloc_mutex);
 	if (s->next_blkno >= s->page_cap)
-	{
-		VsMemCtx prev	 = vs_memctx_switch(s->memctx);
-		uint32_t new_cap = s->page_cap * 2;
-		s->pages		 = arena_grow(
-				s->pages,
-				(size_t)s->page_cap * BLCKSZ,
-				(size_t)new_cap * BLCKSZ);
-		s->page_cap = new_cap;
-		vs_memctx_switch(prev);
-	}
+		aps_grow(s, s->next_blkno + 1);
 	*blkno_out = s->next_blkno++;
 	pthread_mutex_unlock(&s->alloc_mutex);
 	return s->pages + (size_t)*blkno_out * BLCKSZ;
@@ -119,19 +127,8 @@ aps_extend(VsStorage *self, uint32_t npages)
 	BlockNumber start  = s->next_blkno;
 	uint32_t	needed = start + npages;
 
-	while (needed > s->page_cap)
-	{
-		VsMemCtx prev	 = vs_memctx_switch(s->memctx);
-		uint32_t new_cap = s->page_cap * 2;
-		if (new_cap < needed)
-			new_cap = needed;
-		s->pages = arena_grow(
-				s->pages,
-				(size_t)s->page_cap * BLCKSZ,
-				(size_t)new_cap * BLCKSZ);
-		s->page_cap = new_cap;
-		vs_memctx_switch(prev);
-	}
+	if (needed > s->page_cap)
+		aps_grow(s, needed);
 
 	s->next_blkno = needed;
 	pthread_mutex_unlock(&s->alloc_mutex);
@@ -261,7 +258,7 @@ make_array_page_storage(uint32_t est_pages, VsMemCtx memctx)
 	 */
 	ArrayPageStorage s = {
 			.base		= {.ops = &array_page_storage_ops},
-			.pages		= vs_alloc((size_t)est_pages * BLCKSZ),
+			.pages		= vs_memctx_alloc(memctx, (size_t)est_pages * BLCKSZ),
 			.next_blkno = 0,
 			.page_cap	= est_pages,
 			.memctx		= memctx,
@@ -341,6 +338,176 @@ assign_to_cluster_lists(
  * Build
  * ---------------------------------------------------------------- */
 
+/* Sample in vector ID order to make centroid training reproducible. */
+static const float *
+serial_paged_sample(const PrismIndex *idx, uint32_t *nsamples)
+{
+	Dimension dim		= idx->base.dim;
+	size_t	  vec_bytes = (size_t)dim * sizeof(float);
+	uint32_t  limit		= (64u * 1024u * 1024u) / vec_bytes;
+	if (limit > 256000u)
+		limit = 256000u;
+	bool	 cosine	  = idx->base.metric == DISTANCE_COSINE;
+	uint32_t eligible = idx->nvecs;
+	if (cosine)
+	{
+		eligible = 0;
+		for (uint32_t i = 0; i < idx->nvecs; i++)
+			eligible += vs_l2_norm_squared(
+								idx->all_vectors + (size_t)i * dim, dim) >
+						0.0f;
+	}
+	uint32_t count = eligible < limit ? eligible : limit;
+	*nsamples	   = count;
+	if (count == idx->nvecs)
+		return idx->all_vectors;
+
+	if (count == 0)
+	{
+		float *sample = vs_alloc0(vec_bytes);
+		sample[0]	  = 1.0f;
+		*nsamples	  = 1;
+		return sample;
+	}
+
+	float	*sample	 = vs_alloc((size_t)count * vec_bytes);
+	uint32_t ordinal = 0;
+	for (uint32_t i = 0, kept = 0; kept < count; i++)
+	{
+		uint32_t	 next = (uint64_t)kept * eligible / count;
+		uint32_t	 id	  = cosine ? i : next;
+		const float *vec  = idx->all_vectors + (size_t)id * dim;
+		if (cosine &&
+			(!(vs_l2_norm_squared(vec, dim) > 0.0f) || ordinal++ != next))
+			continue;
+		memcpy(sample + (size_t)kept++ * dim, vec, vec_bytes);
+	}
+	return sample;
+}
+
+static bool
+build_serial_pages(
+		PrismIndex			   *idx,
+		const PrismIndexConfig *config,
+		uint32_t				target,
+		uint32_t				fan_out,
+		uint32_t			   *nlist,
+		uint8_t				   *nlevels,
+		float				  **mean,
+		PrismBuildStats		   *stats)
+{
+	Dimension	 dim		 = idx->base.dim;
+	uint64_t	 phase_start = now_ns();
+	uint32_t	 nsamples;
+	const float *samples = serial_paged_sample(idx, &nsamples);
+	stats->ms_sample	 = (double)(now_ns() - phase_start) / 1e6;
+	if (target > nsamples)
+		target = nsamples;
+	KMeansOptions opts = VS_KMEANS_OPTIONS_DEFAULT;
+	opts.algorithm	   = KMEANS_ALGO_LLOYD;
+	if (config->km_nredo > 0)
+		opts.nredo = config->km_nredo;
+	if (config->km_max_iter > 0)
+		opts.max_iterations = config->km_max_iter;
+
+	const PrismBuildConfig paged = {
+			.dim			 = dim,
+			.metric			 = idx->base.metric,
+			.centroid_format = idx->base.centroid_format,
+			.nlist			 = target,
+			.fan_out		 = fan_out,
+			.fastscan		 = config->fastscan != 0,
+			.ref_format		 = config->ref_format,
+	};
+	phase_start = now_ns();
+	PrismSerialTree tree;
+	if (!prism_serial_tree_plan(&tree, &paged, samples, nsamples, &opts))
+		return false;
+	stats->ms_kmeans = (double)(now_ns() - phase_start) / 1e6;
+
+	phase_start			   = now_ns();
+	VsMemCtx	  previous = vs_memctx_switch(idx->memctx);
+	RaBitQParams *params   = vs_rabitq_create(dim, VS_RABITQ_BUILD_SEED);
+	vs_memctx_switch(previous);
+	if (params == NULL)
+	{
+		prism_serial_tree_cleanup(&tree);
+		return false;
+	}
+	idx->posting_storage =
+			make_array_page_storage(tree.layout_end, idx->memctx);
+	VsStorage *storage = &idx->posting_storage.base;
+	prism_build_reserve_layout(storage, tree.layout_end);
+	stats->ms_setup = (double)(now_ns() - phase_start) / 1e6;
+
+	phase_start = now_ns();
+	if (!prism_serial_tree_write(&tree, storage, params, 0))
+	{
+		prism_serial_tree_cleanup(&tree);
+		return false;
+	}
+	stats->ms_centroid = (double)(now_ns() - phase_start) / 1e6;
+
+	phase_start = now_ns();
+	PrismIndexBase router;
+	prism_serial_tree_init_router(
+			&tree,
+			&router,
+			storage,
+			params,
+			VS_RABITQ_BUILD_SEED,
+			config->fastscan);
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &router, 1, PRISM_SECONDARY_TOPK);
+	PrismSorter *sorter = prism_pbuild_sort_begin(
+			NULL,
+			NULL,
+			0,
+			0,
+			true,
+			(uint32_t)prism_posting_entry_size(dim),
+			0);
+	PrismBuildRouteCtx route;
+	prism_build_route_ctx_init(
+			&route,
+			&qs,
+			sorter,
+			params,
+			storage,
+			tree.first_posting,
+			dim,
+			config->soar_lambda,
+			config->boundary_epsilon);
+	for (uint32_t i = 0; i < idx->nvecs; i++)
+	{
+		ItemPointerData tid;
+		ItemPointerSet(&tid, i, 1);
+		prism_build_route_emit(
+				&route, idx->all_vectors + (size_t)i * dim, tid);
+	}
+	prism_build_route_ctx_cleanup(&route);
+	prism_query_state_cleanup(&qs);
+	prism_serial_tree_cleanup(&tree);
+	prism_posting_build_lists(
+			sorter,
+			storage,
+			tree.plan.nleaves,
+			dim,
+			paged.fastscan,
+			paged.ref_format,
+			params,
+			tree.first_posting);
+	stats->ms_posting = (double)(now_ns() - phase_start) / 1e6;
+
+	idx->first_posting		 = tree.first_posting;
+	idx->base.first_centroid = tree.root;
+	idx->base.params		 = params;
+	*nlist					 = tree.plan.nleaves;
+	*nlevels				 = tree.plan.nlevels;
+	*mean					 = tree.plan.leaf_mean;
+	return true;
+}
+
 PrismIndex *
 prism_index_build(
 		Vec32Source			   *src,
@@ -354,6 +521,14 @@ prism_index_build(
 
 	if (src == NULL || src->nvecs == 0 || src->dim == 0 || config == NULL)
 		return NULL;
+	if (config->fan_out != 0 && (config->fan_out < PRISM_MIN_FAN_OUT ||
+								 config->fan_out > PRISM_MAX_FAN_OUT))
+	{
+		vs_warn("index build: fan_out must be 0 (auto) or between %d and %d",
+				PRISM_MIN_FAN_OUT,
+				PRISM_MAX_FAN_OUT);
+		return NULL;
+	}
 	if (!prism_index_dim_supported(src->dim))
 	{
 		vs_warn("index build: %u dimensions is not supported (ceiling %u; "
@@ -439,19 +614,21 @@ prism_index_build(
 		}
 	}
 
+	if (idx->nvecs == 0)
+	{
+		vs_memctx_switch(old_ctx);
+		vs_memctx_delete(idx_ctx);
+		return NULL;
+	}
 	if (idx->base.metric == DISTANCE_COSINE)
 		normalize_all(idx->all_vectors, idx->nvecs, dim);
 
 	double ms_sample = (double)(now_ns() - t_phase) / 1e6;
 
-	/*
-	 * Paged RaBitQ builds with at least one worker run the shared parallel
-	 * build driver (sampling + k-means + bounded streaming posting) — the same
-	 * code path the PostgreSQL extension uses. Flat and serial builds keep the
-	 * in-memory path below.
-	 */
-	bool use_driver = config->encode_rabitq &&
-					  config->posting_fmt == PRISM_POSTING_FMT_PAGES;
+	bool paged = config->encode_rabitq &&
+				 config->posting_fmt == PRISM_POSTING_FMT_PAGES;
+	bool			serial_paged = paged && config->nworkers == 0;
+	PrismBuildStats serial_stats = {0};
 
 	HKMeansResult *tree			  = NULL;
 	uint32_t	   drv_nlist	  = 0; /* driver path: streamed tree shape */
@@ -461,7 +638,7 @@ prism_index_build(
 	double		   ms_kmeans	  = 0;
 	float		  *sa_global_mean = NULL; /* driver's leaf-centroid mean */
 
-	if (use_driver)
+	if (paged)
 	{
 		t_phase = now_ns();
 
@@ -469,21 +646,29 @@ prism_index_build(
 		 * path must know to read them as fastscan (not AoS). */
 		idx->base.fastscan	 = config->fastscan != 0;
 		idx->base.ref_format = config->ref_format;
+	}
 
-		/* Upper bound on leaves (fan_out^nlevels, matching the tree the driver
-		 * builds). */
-		uint32_t max_nlist = prism_max_nlist(nlist, fan_out);
-
-		/*
-		 * Long-lived posting storage for the driver's streamed pages. The
-		 * driver reserves a centroid region at the front (left unwritten here
-		 * — the centroid pages go to centroid_storage below) and writes
-		 * posting pages after it. Head blocks are formula-derived
-		 * (first_posting + leaf), so no head array is needed.
-		 */
-		uint32_t est_pages	 = idx->nvecs / 4 + max_nlist + 256;
-		idx->posting_storage = make_array_page_storage(est_pages, idx_ctx);
-
+	if (serial_paged)
+	{
+		vs_memctx_switch(build_ctx);
+		if (!build_serial_pages(
+					idx,
+					config,
+					nlist,
+					fan_out,
+					&drv_nlist,
+					&drv_nlevels,
+					&sa_global_mean,
+					&serial_stats))
+			drv_nlist = 0;
+		serial_stats.ms_total = ms_sample + (double)(now_ns() - t_phase) / 1e6;
+		serial_stats.ms_sample += ms_sample;
+	}
+	else if (paged)
+	{
+		uint32_t max_nlist	  = prism_max_nlist(nlist, fan_out);
+		uint32_t est_pages	  = idx->nvecs / 4 + max_nlist + 256;
+		idx->posting_storage  = make_array_page_storage(est_pages, idx_ctx);
 		RelationData heap_rel = {
 				.vectors = idx->all_vectors,
 				.nvecs	 = idx->nvecs,
@@ -492,24 +677,23 @@ prism_index_build(
 		RelationData index_rel = {
 				.page_count = &idx->posting_storage.next_blkno,
 		};
-		/* The driver streams worker→leader, so it needs at least one worker;
-		 * a serial (nworkers==0) PAGES build runs through the driver with one.
-		 */
-		IndexInfo index_info = {
-				.ii_ParallelWorkers = (int)(nworkers > 0 ? nworkers : 1)};
-		PrismBuildConfig cfg = {
-				.dim			 = dim,
-				.metric			 = config->metric,
-				.centroid_format = idx->base.centroid_format,
-				/* The tree expands to up to fan_out^nlevels leaves; size the
-				 * shared regions for that bound (matches the PG caller). */
-				.nlist			  = max_nlist,
-				.fan_out		  = fan_out,
-				.soar_lambda	  = config->soar_lambda,
-				.boundary_epsilon = config->boundary_epsilon,
-				.fastscan		  = config->fastscan != 0,
-				.ref_format		  = config->ref_format,
-		};
+		/* Auto can resolve to zero, but this driver needs a worker. */
+		if (nworkers == 0)
+			nworkers = 1;
+		IndexInfo		 index_info = {.ii_ParallelWorkers = (int)nworkers};
+		PrismBuildConfig cfg		= {
+					   .dim				= dim,
+					   .metric			= config->metric,
+					   .centroid_format = idx->base.centroid_format,
+				   /* The tree expands to up to fan_out^nlevels leaves; size the
+					* shared regions for that bound (matches the PG caller). */
+					   .nlist			 = max_nlist,
+					   .fan_out			 = fan_out,
+					   .soar_lambda		 = config->soar_lambda,
+					   .boundary_epsilon = config->boundary_epsilon,
+					   .fastscan		 = config->fastscan != 0,
+					   .ref_format		 = config->ref_format,
+		   };
 
 		double heap_tuples = 0, indtuples = 0, soar_dupes = 0;
 
@@ -540,11 +724,11 @@ prism_index_build(
 		 * here; on the off chance it does, the empty guard below returns. */
 		if (!ok)
 			drv_nlist = 0;
+		idx->base.first_centroid = prism_first_centroid_blkno(dim);
 
 		ms_kmeans = (double)(now_ns() - t_phase) / 1e6;
 	}
-
-	if (!use_driver)
+	else
 	{
 		/* --- Phase: kmeans (serial; FLAT/no-RaBitQ do not need parallel)
 		 * --- */
@@ -596,20 +780,16 @@ prism_index_build(
 
 	vs_memctx_switch(idx_ctx);
 
-	if (use_driver ? drv_nlist == 0 : tree == NULL)
+	if (paged ? drv_nlist == 0 : tree == NULL)
 	{
 		vs_memctx_switch(old_ctx);
 		vs_memctx_delete(idx_ctx); /* frees idx, build_ctx, everything */
 		return NULL;
 	}
 
-	if (use_driver)
+	if (paged)
 	{
-		/* Paged parallel build: do_parallel_build streamed the whole centroid
-		 * tree + posting heads into posting_storage (no in-RAM tree). The
-		 * query routes page-backed over those pages via idx->base, so skip the
-		 * tree-centroid finalize entirely (the returned tree is only a carrier
-		 * of leaf/level counts). */
+		/* The paged query routes directly over the written centroid pages. */
 		nlist			  = drv_nlist;
 		idx->nlist		  = nlist;
 		idx->base.nlevels = drv_nlevels;
@@ -621,12 +801,8 @@ prism_index_build(
 		 * collapse the beam to width 1 and skip the coverage floors). */
 		idx->base.centroid_error_scale = 0.0f;
 		idx->base.centroid_beam_scale  = 0.5f;
-		/* The streaming build reserves block 0 for the meta page (and the
-		 * mean's reference pages after it, left blank here: the standalone
-		 * mean lives in RAM) and writes the root centroid page in place
-		 * right after, following its subtrees. */
-		idx->base.first_centroid = prism_first_centroid_blkno(dim);
-		idx->base.params		 = vs_rabitq_create(dim, VS_RABITQ_BUILD_SEED);
+		if (idx->base.params == NULL)
+			idx->base.params = vs_rabitq_create(dim, VS_RABITQ_BUILD_SEED);
 		/* The paged query needs no per-cluster lists, but the bindings API
 		 * reads idx->clusters[c].count for build stats; give it zeroed entries
 		 * (count 0 -> the API falls back to size estimates). */
@@ -645,7 +821,9 @@ prism_index_build(
 		vs_memctx_switch(old_ctx);
 		vs_memctx_delete(build_ctx);
 
-		if (stats != NULL)
+		if (stats != NULL && serial_paged)
+			*stats = serial_stats;
+		else if (stats != NULL)
 		{
 			stats->ms_sample = ms_sample;
 			stats->ms_kmeans = ms_kmeans;
@@ -653,9 +831,10 @@ prism_index_build(
 			stats->nworkers	 = nworkers;
 		}
 
-		idx->base.centroid_storage = &idx->posting_storage.base;
-		idx->base.posting_storage  = &idx->posting_storage.base;
-		idx->base.page_base		   = idx->posting_storage.pages;
+		idx->base.centroid_storage			= &idx->posting_storage.base;
+		idx->base.posting_storage			= &idx->posting_storage.base;
+		idx->base.page_base					= idx->posting_storage.pages;
+		idx->posting_storage.scan_page_base = &idx->base.page_base;
 
 		idx->posting_storage.all_vectors = idx->all_vectors;
 		idx->posting_storage.nvecs		 = idx->nvecs;
@@ -803,8 +982,7 @@ prism_index_build(
 		/* This (non-driver) path stores cluster indices as leaf child blocks;
 		 * the inline flat query maps them to per-cluster lists. Leaf j's child
 		 * is posting_base + global_leaf_index, so posting_base = 0 yields the
-		 * leaf (cluster) index directly. The paged build takes the use_driver
-		 * path, which writes the centroid tree itself and returns above. */
+		 * leaf (cluster) index directly. Paged builds write their own tree. */
 		vs_memctx_switch(build_ctx);
 		bool needs_rq_params =
 				(idx->base.centroid_format == PRISM_CENTROID_FMT_RABITQ ||

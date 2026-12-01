@@ -611,13 +611,18 @@ check_wide_dim_recall(
 	ASSERT_NOT_NULL(idx, "build at 4096 should succeed");
 	if (paged)
 	{
-		/* Block 0 is the metapage; the mean's three reference pages follow
-		 * it, so the centroid region starts at block 4. */
-		ASSERT_EQ(
-				prism_first_centroid_blkno(dim),
-				idx->base.first_centroid,
-				"the centroid region starts past the mean's pages");
-		ASSERT_EQ(4u, idx->base.first_centroid, "which is block 4 at 4096");
+		/* The reserved mean pages precede the centroid region. The serial
+		 * writer emits the root after its children. */
+		BlockNumber first = prism_first_centroid_blkno(dim);
+		BlockNumber root  = idx->base.first_centroid;
+		ASSERT_EQ(4u, first, "centroid region starts at block 4");
+		ASSERT_TRUE(
+				root >= first && root < idx->first_posting,
+				"root is in the centroid region");
+		if (nworkers == 0)
+			ASSERT_TRUE(root > first, "serial root follows its children");
+		else
+			ASSERT_EQ(first, root, "parallel root comes first");
 		verify_head_meta(result, idx);
 
 		FormatTally formats = tally_entry_formats(idx);
@@ -679,6 +684,110 @@ TEST(wide_dim_fastscan_serial)
 TEST(wide_dim_fastscan_parallel)
 {
 	check_wide_dim_recall(result, 4, true, 16);
+}
+
+TEST(paged_serial_repeatable)
+{
+	const uint32_t	 dim = 32, nvecs = 1500;
+	float			*vecs	= make_vectors(nvecs, dim, 17);
+	PrismIndexConfig config = {
+			.nlist		   = 16,
+			.fan_out	   = 4,
+			.metric		   = DISTANCE_COSINE,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.fastscan	   = 16,
+			.nworkers	   = 0,
+	};
+	memset(vecs, 0, (size_t)dim * sizeof(float));
+
+	PrismIndex *a = build_from_array(vecs, nvecs, dim, &config);
+	PrismIndex *b = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(a, "first build");
+	ASSERT_NOT_NULL(b, "second build");
+	BlockNumber first = prism_first_centroid_blkno(dim);
+	ASSERT_TRUE(a->base.first_centroid > first, "serial postorder layout");
+	ASSERT_EQ(a->base.first_centroid, b->base.first_centroid, "same root");
+	ASSERT_EQ(a->first_posting, b->first_posting, "same posting start");
+	ASSERT_EQ(
+			a->posting_storage.next_blkno,
+			b->posting_storage.next_blkno,
+			"same size");
+	verify_head_meta(result, a);
+	verify_head_meta(result, b);
+
+	PrismQueryCtx *qa = prism_query_ctx_create(a, 5, 3);
+	PrismQueryCtx *qb = prism_query_ctx_create(b, 5, 3);
+	for (uint32_t i = 1; i <= 10; i++)
+	{
+		uint32_t	 ids_a[5], ids_b[5];
+		const float *query = vecs + (size_t)i * dim;
+		uint32_t	 na	   = prism_query_exec(
+				   qa, query, 5, 3, VS_DISTANCE_MODE_ASYMMETRIC, true, ids_a);
+		uint32_t nb = prism_query_exec(
+				qb, query, 5, 3, VS_DISTANCE_MODE_ASYMMETRIC, true, ids_b);
+		ASSERT_EQ(5u, na, "first build supplies full top k");
+		ASSERT_EQ(na, nb, "same result count");
+		ASSERT_MEM_EQ(ids_a, ids_b, sizeof(ids_a), "same ranking");
+		for (uint32_t j = 0; j < na; j++)
+			ASSERT_TRUE(ids_a[j] != 0, "zero vector is not a cosine result");
+	}
+	prism_query_ctx_destroy(qa);
+	prism_query_ctx_destroy(qb);
+	prism_index_destroy(a);
+	prism_index_destroy(b);
+}
+
+TEST(paged_rejects_invalid_fan_out)
+{
+	float			*vecs	= make_vectors(64, 16, 11);
+	PrismIndexConfig config = {
+			.nlist		   = 12,
+			.fan_out	   = 1,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.nworkers	   = 1,
+	};
+	ASSERT_NULL(
+			build_from_array(vecs, 64, 16, &config),
+			"reject fan_out 1 before starting a worker");
+	config.fan_out = PRISM_MAX_FAN_OUT + 1;
+	ASSERT_NULL(
+			build_from_array(vecs, 64, 16, &config),
+			"parallel build rejects an out-of-range fan-out");
+	config.nworkers = 0;
+	ASSERT_NULL(
+			build_from_array(vecs, 64, 16, &config),
+			"serial build rejects an out-of-range fan-out");
+}
+
+TEST(paged_serial_samples_nonzero_cosine_vectors)
+{
+	/* At this dimension the sample cap is 2048 rows. Place every
+	 * nonzero vector where striding over all 2064 rows would miss it. */
+	const uint32_t dim = 8192, nvecs = 2064;
+	float		  *vecs = vs_alloc0((size_t)nvecs * dim * sizeof(float));
+	for (uint32_t i = 0; i < 16; i++)
+	{
+		uint32_t id					   = 129 * (i + 1) - 1;
+		vecs[(size_t)id * dim + i % 2] = 1.0f;
+	}
+	PrismIndexConfig config = {
+			.nlist		   = 2,
+			.fan_out	   = 2,
+			.metric		   = DISTANCE_COSINE,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.nworkers	   = 0,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "sparse cosine input builds");
+	ASSERT_EQ(2u, idx->nlist, "training sees the nonzero vectors");
+	prism_index_destroy(idx);
 }
 
 /*

@@ -757,6 +757,14 @@ prism_pbuild_sort_put(PrismSorter *s, uint32_t cluster, const void *entry)
 void
 prism_pbuild_sort_performsort(PrismSorter *s)
 {
+	if (s->sh == NULL)
+	{
+		/* A serial sort owns all the records it reads back. */
+		if (s->n != 0)
+			qsort(s->buf, s->n, s->stride, prism_sort_cluster_cmp);
+		return;
+	}
+
 	if (!s->is_leader)
 	{
 		/* Hand the buffer and its arena to the coordinator; the leader reads
@@ -811,7 +819,7 @@ prism_pbuild_sort_getnext(
 void
 prism_pbuild_sort_end(PrismSorter *s)
 {
-	if (s->is_leader)
+	if (s->is_leader && s->sh != NULL)
 	{
 		/* Delete the worker arenas handed over at performsort (this frees
 		 * their record buffers); then our own arena frees the merged buffer

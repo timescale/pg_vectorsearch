@@ -265,6 +265,17 @@ search uses, at several k:
 
 Comparing SIMD implementations is covered in [simd.md](simd.md#cli-benchmarks).
 
+Use `--workers 0` to build a standalone paged RaBitQ index on one
+thread before measuring search:
+
+```bash
+./bin/vectorsearch bench search --posting-layout pages --workers 0
+```
+
+This trains on a fixed-order sample and writes the same page formats as
+the parallel build. It uses the standalone in-memory posting sort.
+Omitting `--workers` retains automatic parallelism.
+
 `bench idset` times the id set the candidate extract deduplicates with,
 and reports the longest run of occupied slots, the most slots a lookup
 walks:

@@ -43,11 +43,12 @@ typedef struct PrismClusterList
  * ---------------------------------------------------------------- */
 typedef struct ArrayPageStorage
 {
-	VsStorage		base; /* must be first */
-	char		   *pages;
-	uint32_t		next_blkno;
-	uint32_t		page_cap;
-	VsMemCtx		memctx;		 /* owning context for page growth */
+	VsStorage base; /* must be first */
+	char	 *pages;
+	char	**scan_page_base; /* optional direct-scan pointer to refresh */
+	uint32_t  next_blkno;
+	uint32_t  page_cap;
+	VsMemCtx  memctx;			 /* owning context for page growth */
 	pthread_mutex_t alloc_mutex; /* protects next_blkno + page growth */
 	const float	   *all_vectors; /* for reranking (NULL if not set) */
 	uint32_t		nvecs;
