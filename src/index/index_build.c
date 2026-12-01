@@ -19,8 +19,146 @@
 #include "index/centroid_build.h"
 #include "index/index_build.h"
 #include "index/parallel_build.h" /* PrismBlobStore seam (plan/write replay) */
+#include "index/posting_build.h"
 #include "index/posting_page.h"
 #include "quant/fastscan.h"
+
+bool
+prism_serial_tree_plan(
+		PrismSerialTree		   *tree,
+		const PrismBuildConfig *config,
+		const float			   *samples,
+		uint32_t				nsamples,
+		const KMeansOptions	   *opts)
+{
+	*tree		= (PrismSerialTree){.config = config, .nsamples = nsamples};
+	tree->nodes = prism_pbuild_blobstore_begin();
+	if (!prism_routing_tree_plan(
+				samples,
+				nsamples,
+				config->dim,
+				config->nlist,
+				config->fan_out,
+				config->metric,
+				config->centroid_format,
+				config->ref_format,
+				opts,
+				tree->nodes,
+				&tree->plan))
+	{
+		prism_serial_tree_cleanup(tree);
+		return false;
+	}
+	prism_pbuild_blobstore_rewind(tree->nodes);
+	if (config->metric == DISTANCE_COSINE)
+		vs_l2_normalize(tree->plan.leaf_mean, config->dim);
+	tree->first_posting = prism_first_centroid_blkno(config->dim) +
+						  tree->plan.centroid_pages;
+	tree->layout_end = prism_leaf_head_blkno(
+			tree->first_posting,
+			tree->plan.nleaves,
+			prism_posting_reference_pages(config->dim, config->ref_format));
+	return true;
+}
+
+bool
+prism_serial_tree_write(
+		PrismSerialTree	   *tree,
+		VsStorage		   *storage,
+		const RaBitQParams *params,
+		uint64_t			work_mem_kb)
+{
+	const PrismBuildConfig *config = tree->config;
+	Dimension				dim	   = config->dim;
+	BlockNumber				first  = prism_first_centroid_blkno(dim);
+	tree->has_exact				   = prism_exact_centroid_enabled(
+			   tree->plan.nlevels, config->centroid_format);
+	if (tree->has_exact)
+		prism_exact_centroid_collector_init(
+				&tree->exact,
+				dim,
+				config->centroid_format,
+				first,
+				tree->plan.centroid_pages,
+				prism_exact_centroid_budget(work_mem_kb),
+				prism_exact_centroid_expected_slots(
+						tree->plan.nleaves, config->fan_out));
+
+	PrismHeadWriteCtx head;
+	prism_head_write_ctx_init(
+			&head,
+			storage,
+			params,
+			dim,
+			config->fastscan,
+			config->ref_format,
+			tree->first_posting);
+	tree->root = prism_routing_tree_write(
+			storage,
+			tree->nsamples,
+			dim,
+			config->metric,
+			config->nlist,
+			config->fan_out,
+			config->centroid_format,
+			config->ref_format,
+			params,
+			tree->plan.leaf_mean,
+			tree->nodes,
+			tree->first_posting,
+			first,
+			prism_write_leaf_head,
+			&head,
+			tree->has_exact ? &tree->exact : NULL);
+	prism_head_write_ctx_cleanup(&head);
+	prism_pbuild_blobstore_end(tree->nodes);
+	tree->nodes = NULL;
+	return tree->root != InvalidBlockNumber;
+}
+
+void
+prism_serial_tree_init_router(
+		PrismSerialTree *tree,
+		PrismIndexBase	*router,
+		VsStorage		*storage,
+		RaBitQParams	*params,
+		uint64_t		 seed,
+		int				 fastscan_bits)
+{
+	const PrismBuildConfig *config = tree->config;
+	prism_build_router_base_init(
+			router,
+			params,
+			storage,
+			config->dim,
+			tree->plan.nlevels,
+			tree->root,
+			config->metric,
+			config->centroid_format,
+			fastscan_bits,
+			PRISM_BUILD_CENTROID_ERROR_SCALE,
+			PRISM_BUILD_CENTROID_BEAM_SCALE,
+			config->fan_out,
+			tree->plan.nleaves,
+			seed,
+			tree->plan.leaf_mean,
+			vs_alloc((size_t)config->dim * sizeof(float)));
+	router->ref_format = config->ref_format;
+	if (tree->has_exact)
+	{
+		prism_exact_centroid_view(&tree->exact, &tree->exact_view);
+		router->exact_internal = &tree->exact_view;
+	}
+}
+
+void
+prism_serial_tree_cleanup(PrismSerialTree *tree)
+{
+	if (tree->nodes != NULL)
+		prism_pbuild_blobstore_end(tree->nodes);
+	if (tree->has_exact)
+		prism_exact_centroid_collector_cleanup(&tree->exact);
+}
 
 /* ----------------------------------------------------------------
  * Exact internal-centroid collection — see index_build.h
@@ -1158,9 +1296,9 @@ prism_auto_fan_out(uint32_t fan_out, uint32_t nlist, uint32_t default_fan_out)
 		return (nlist <= fan_out) ? nlist : fan_out;
 
 	uint32_t f = (uint32_t)ceil(sqrt((double)nlist));
-	if (f > 256)
+	if (f > PRISM_MAX_FAN_OUT)
 		f = (uint32_t)ceil(cbrt((double)nlist));
-	return f;
+	return f <= PRISM_MAX_FAN_OUT ? f : PRISM_MAX_FAN_OUT;
 }
 
 /* Target entries per posting list at this dimension -- see the header. */

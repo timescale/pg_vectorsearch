@@ -33,6 +33,22 @@
 TEST_GROUP(RoutingTree);
 TEST_MEMCTX_FIXTURE();
 
+TEST(auto_fan_out_fits_paged_metadata)
+{
+	ASSERT_EQ(
+			PRISM_MAX_FAN_OUT,
+			prism_auto_fan_out(0, 255u * 255u, 0),
+			"square-root fan-out fits at the limit");
+	ASSERT_EQ(
+			41u,
+			prism_auto_fan_out(0, 256u * 256u, 0),
+			"switch to cube root before overflowing the fan-out field");
+	ASSERT_EQ(
+			PRISM_MAX_FAN_OUT,
+			prism_auto_fan_out(0, UINT32_MAX, 0),
+			"cube-root fan-out is also bounded");
+}
+
 /* Deterministic pseudo-random vectors (local copy of the standalone test
  * helper). The generator is the shared one, so a seed gives the same
  * vectors on every platform. */

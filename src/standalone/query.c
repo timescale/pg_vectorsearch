@@ -406,7 +406,10 @@ prism_query_exec(
 		return 0;
 
 	if (ctx->has_query_state)
+	{
+		ctx->search.pscan.page_base = ctx->idx->base.page_base;
 		return exec_paged(ctx, query, k, nprobe, mode, rerank, result_ids);
+	}
 	else
 		return exec_fallback(ctx, query, k, nprobe, mode, rerank, result_ids);
 }

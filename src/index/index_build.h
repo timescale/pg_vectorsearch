@@ -16,12 +16,9 @@
  * Who runs what: the build has a serial shape and a parallel shape, and
  * this header serves both.
  *
- *   Serial (one process; do_serial_build in pg/build.c):
- *     prism_routing_tree_plan   clusters the sample once (recording each
- *                             node into a blob store) and sizes the page
- *                             layout;
- *     prism_routing_tree_write  replays the recorded nodes and streams
- *                             every centroid + head page.
+ *   Serial (PostgreSQL backend or standalone thread):
+ *     prism_serial_tree_plan   clusters the sample and records the nodes;
+ *     prism_serial_tree_write  replays the nodes into centroid and head pages.
  *
  *   Parallel (leader + N workers; see parallel_build.h for the barrier
  *   choreography). Clustering is divided by ROOT CHILD: after the
@@ -51,6 +48,8 @@
 #define PRISM_INDEX_BUILD_H
 
 struct PrismBlobStore;
+struct PrismBuildConfig;
+struct PrismIndexBase;
 #include <stdint.h>
 
 #include "algo/hkmeans.h"
@@ -391,7 +390,7 @@ typedef void (*PrismStreamLeafCb)(
 		void *arg, uint32_t leaf, const float *centroid);
 
 /*
- * WRITE pass: cluster the sample again (identical tree) and stream the
+ * WRITE pass: replay the recorded tree and stream the
  * centroid pages to `storage` via on-demand block allocation (post-order, root
  * last). Leaf c's head is prism_leaf_head_blkno(first_posting, c, stride),
  * and on_leaf (if set) fires per leaf so the caller can write that leaf's
@@ -419,6 +418,42 @@ BlockNumber prism_routing_tree_write(
 		PrismStreamLeafCb			 on_leaf,
 		void						*on_leaf_arg,
 		PrismExactCentroidCollector *collector);
+
+/* Keep config alive through replay and routing. The caller owns leaf_mean;
+ * the tree owns the replay data and exact centroids. */
+typedef struct PrismSerialTree
+{
+	const struct PrismBuildConfig *config;
+	uint32_t					   nsamples;
+	PrismStreamTreePlan			   plan;
+	struct PrismBlobStore		  *nodes;
+	BlockNumber					   first_posting;
+	BlockNumber					   layout_end;
+	BlockNumber					   root;
+	PrismExactCentroidCollector	   exact;
+	PrismExactInternalCentroids	   exact_view;
+	bool						   has_exact;
+} PrismSerialTree;
+
+bool prism_serial_tree_plan(
+		PrismSerialTree				  *tree,
+		const struct PrismBuildConfig *config,
+		const float					  *samples,
+		uint32_t					   nsamples,
+		const KMeansOptions			  *opts);
+bool prism_serial_tree_write(
+		PrismSerialTree	   *tree,
+		VsStorage		   *storage,
+		const RaBitQParams *params,
+		uint64_t			work_mem_kb);
+void prism_serial_tree_init_router(
+		PrismSerialTree		  *tree,
+		struct PrismIndexBase *router,
+		VsStorage			  *storage,
+		RaBitQParams		  *params,
+		uint64_t			   seed,
+		int					   fastscan_bits);
+void prism_serial_tree_cleanup(PrismSerialTree *tree);
 
 /*
  * Stream one already-built subtree (an HKMeansResult a parallel worker
@@ -456,6 +491,9 @@ BlockNumber prism_routing_subtree_write(
 		PrismStreamLeafCb			 on_leaf,
 		void						*on_leaf_arg,
 		PrismExactCentroidCollector *collector);
+
+#define PRISM_MIN_FAN_OUT 2
+#define PRISM_MAX_FAN_OUT UINT8_MAX
 
 /*
  * Auto-tune fan_out from nlist.

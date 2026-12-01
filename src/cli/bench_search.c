@@ -12,6 +12,7 @@
 
 #include "vs_config.h"
 
+#include <errno.h>
 #include <getopt.h>
 #include <math.h>
 #include <stdbool.h>
@@ -28,6 +29,7 @@
 
 #include "bench.h"
 #include "cmd.h"
+#include "index/index_build.h"
 #include "index/query_scan.h"
 #include "kv.h"
 #include "standalone/api.h"
@@ -227,6 +229,27 @@ print_usage(CmdContext *ctx)
  * Entry point
  * ---------------------------------------------------------------- */
 
+static bool
+parse_build_option(
+		const char *name,
+		const char *arg,
+		int64_t		min,
+		int64_t		max,
+		int64_t	   *value)
+{
+	char *end;
+	errno		   = 0;
+	int64_t parsed = strtoll(arg, &end, 10);
+	if (errno == ERANGE || end == arg || *end != '\0' || parsed < min ||
+		parsed > max)
+	{
+		fprintf(stderr, "Error: invalid %s value '%s'\n", name, arg);
+		return false;
+	}
+	*value = parsed;
+	return true;
+}
+
 int
 cmd_bench_search(CmdContext *ctx)
 {
@@ -292,8 +315,23 @@ cmd_bench_search(CmdContext *ctx)
 			config.nlist = (uint32_t)atoi(optarg);
 			break;
 		case 'f':
-			config.fan_out = (uint32_t)atoi(optarg);
+		{
+			int64_t fan_out;
+			if (!parse_build_option(
+						"--fan-out", optarg, 0, PRISM_MAX_FAN_OUT, &fan_out))
+				return 1;
+			if (fan_out != 0 && fan_out < PRISM_MIN_FAN_OUT)
+			{
+				fprintf(stderr,
+						"Error: --fan-out must be 0 (auto) or between %d and "
+						"%d\n",
+						PRISM_MIN_FAN_OUT,
+						PRISM_MAX_FAN_OUT);
+				return 1;
+			}
+			config.fan_out = (uint32_t)fan_out;
 			break;
+		}
 		case 'p':
 			config.nprobe = (uint32_t)atoi(optarg);
 			break;
@@ -322,11 +360,18 @@ cmd_bench_search(CmdContext *ctx)
 			config.warmup = (uint32_t)atoi(optarg);
 			break;
 		case 'R':
-			config.nredo = (uint32_t)atoi(optarg);
-			break;
 		case 'I':
-			config.km_iter = (uint32_t)atoi(optarg);
+		{
+			int64_t		value;
+			const char *name = opt == 'R' ? "--nredo" : "--km-iter";
+			if (!parse_build_option(name, optarg, 0, UINT32_MAX, &value))
+				return 1;
+			if (opt == 'R')
+				config.nredo = (uint32_t)value;
+			else
+				config.km_iter = (uint32_t)value;
 			break;
+		}
 		case 'H':
 			config.hdf5_path = optarg;
 			break;
@@ -362,8 +407,14 @@ cmd_bench_search(CmdContext *ctx)
 			config.boundary_epsilon = atof(optarg);
 			break;
 		case 'w':
-			config.nworkers = (int32_t)atoi(optarg);
+		{
+			int64_t workers;
+			if (!parse_build_option(
+						"--workers", optarg, -1, INT32_MAX, &workers))
+				return 1;
+			config.nworkers = (int32_t)workers;
 			break;
+		}
 		case 'h':
 			config.help = true;
 			break;
