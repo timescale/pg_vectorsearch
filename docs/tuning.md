@@ -107,6 +107,12 @@ many mean routing overhead and starved k-means training.
     setting. A probe's cost is pages read, so the resting size is
     denominated in pages and follows from the dimension.
     `prism_index_settings()` reports both derived values.
+- **Inspect the target:** `SELECT prism_auto_nlist(100000, 768);`
+  computes the automatic `nlist` for that row count and dimension using
+  the default `target_pages`. Pass the index's `target_pages` as a third
+  argument if it differs. The result is bounded to 1–2,000,000 lists.
+  The built `nlist` in `prism_index_settings()` can be smaller when the
+  build has too few samples, particularly for an empty table (one list).
 - **Change it** only when the table will grow far beyond its size at
   `CREATE INDEX` time (the estimate is taken then): either build with
   the target size's value in mind, or rebuild after loading.
