@@ -69,6 +69,41 @@
 #include "types/vec16.h"
 #include "types/vec32.h"
 
+PG_FUNCTION_INFO_V1(vs_auto_nlist);
+
+/* Report the build's automatic list count for a supplied row count. */
+Datum
+vs_auto_nlist(PG_FUNCTION_ARGS)
+{
+	int64 row_count	   = PG_GETARG_INT64(0);
+	int32 dim		   = PG_GETARG_INT32(1);
+	int32 target_pages = PG_GETARG_INT32(2);
+
+	if (!prism_index_dim_supported((uint32_t)dim))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid prism index dimension: %d", dim)));
+	if (target_pages < 0 || target_pages > PRISM_MAX_TARGET_PAGES)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("target_pages must be between 0 and %d",
+						PRISM_MAX_TARGET_PAGES)));
+
+	/*
+	 * Beyond the list ceiling the answer is fixed. Avoid passing a count
+	 * large enough to overflow prism_auto_nlist's uint32_t casts.
+	 */
+	double ceiling_rows = (double)PRISM_MAX_NLIST *
+						  prism_target_entries_per_dim(
+								  (Dimension)dim, (uint32_t)target_pages);
+	if ((double)row_count >= ceiling_rows)
+		PG_RETURN_INT32(PRISM_MAX_NLIST);
+
+	uint32_t nlist = prism_auto_nlist(
+			(double)row_count, (Dimension)dim, (uint32_t)target_pages);
+	PG_RETURN_INT32(nlist > PRISM_MAX_NLIST ? PRISM_MAX_NLIST : nlist);
+}
+
 /* ----------------------------------------------------------------
  * Build state (PrismBuildParams is in build.h, shared with the
  * parallel leader)

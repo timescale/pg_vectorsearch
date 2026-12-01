@@ -197,6 +197,10 @@ Defaults are tuned from large-scale benchmarks; most deployments only
 ever adjust `prism.nprobe`.
 See the [tuning guide][tuning-doc] for every index parameter and GUC,
 their tradeoffs, and when changing them makes sense.
+To estimate the automatic cluster count for a given row count and dimension,
+use `SELECT prism_auto_nlist(100000, 768);` (optional third argument:
+`target_pages`, with `0` selecting the default). The built count is available
+from `prism_index_settings('your_index'::regclass)`.
 
 ### Maintenance
 

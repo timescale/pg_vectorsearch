@@ -806,6 +806,16 @@ CREATE OPERATOR CLASS vec16_cosine_ops
 -- index inspection functions
 -- =====================================================================
 
+-- Predict the automatic nlist for a row count and dimension. This is the
+-- sizing target, not the built nlist, which can be limited by the sample
+-- size (notably for an empty table). target_pages = 0 uses the default.
+CREATE FUNCTION prism_auto_nlist(
+        row_count bigint, dim integer, target_pages integer DEFAULT 0
+    ) RETURNS integer
+    AS 'MODULE_PATHNAME', 'vs_auto_nlist'
+    LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE
+    SET search_path = pg_catalog, pg_temp;
+
 CREATE FUNCTION prism_centroid_pages(regclass)
     RETURNS TABLE (
         blkno       integer,

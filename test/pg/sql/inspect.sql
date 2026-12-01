@@ -440,6 +440,29 @@ RESET enable_seqscan;
 -- prism_index_settings
 -- =====================================================================
 
+-- Automatic sizing is callable without an index. Small tables use the
+-- sqrt floor; large row counts saturate at the index's nlist ceiling.
+SELECT prism_auto_nlist(0, 768) AS empty_target,
+       prism_auto_nlist(-10, 768) AS negative_target,
+       prism_auto_nlist(1000, 768) AS sqrt_target,
+       prism_auto_nlist(65536, 768) AS crossover_target,
+       prism_auto_nlist(9223372036854775807, 768) AS capped_target;
+
+-- 0 is the default target_pages; a larger page target yields fewer lists
+-- when the page term, rather than the sqrt floor, determines the size.
+SELECT prism_auto_nlist(1000000, 128) =
+       prism_auto_nlist(1000000, 128, 0) AS default_pages,
+       prism_auto_nlist(1000000, 128, 1) >
+       prism_auto_nlist(1000000, 128, 64) AS pages_change_target;
+SELECT prism_auto_nlist(NULL::bigint, 768) IS NULL AS strict_null;
+
+-- Reject dimensions and page targets a prism index cannot use.
+SELECT prism_auto_nlist(1000, 0);
+SELECT prism_auto_nlist(1000, 3000);
+SELECT prism_auto_nlist(1000, 8193);
+SELECT prism_auto_nlist(1000, 768, -1);
+SELECT prism_auto_nlist(1000, 768, 65);
+
 -- Explicit options are reported back as set, with source 'option'.
 -- (nlist and nlevels are asserted by predicate, not value: the built
 -- cluster count can vary with k-means convergence across platforms.
