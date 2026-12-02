@@ -39,6 +39,7 @@ else
       'build_logging',
       'cost',
       'query_settings',
+      'tie_break',
       'scan_stats',
       'empty_table',
       'zero_vec32s',
