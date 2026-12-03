@@ -90,13 +90,21 @@ typedef struct VsStorageOps
 	 *   query              — query vector (float array)
 	 *   dim                — vector dimension
 	 *   candidates[count]  — approximate results (id encodes TID)
+	 *   keep_ties          — return the whole run of rows sharing the
+	 *                        keep-th exact distance, instead of cutting
+	 *                        it at keep. For an ORDER BY that breaks
+	 *                        ties on another column: the sort above can
+	 *                        only order rows the index hands it.
 	 *
 	 * Output:
-	 *   out_indices[keep]   — indices into candidates
-	 *   out_distances[keep] — exact distances
+	 *   out_indices[]       — indices into candidates
+	 *   out_distances[]     — exact distances
 	 *
-	 * Returns: result count (<= keep), sorted by distance asc.
-	 * NULL pointer means reranking is not supported.
+	 * Returns: result count, sorted by distance asc. At most keep,
+	 * except under keep_ties, where a tied run at the boundary can
+	 * take it higher -- bounded by count, which is what the output
+	 * buffers are sized for. NULL pointer means reranking is not
+	 * supported.
 	 */
 	uint32_t (*rerank)(
 			VsStorage		  *self,
@@ -105,6 +113,7 @@ typedef struct VsStorageOps
 			const VsTopKEntry *candidates,
 			uint32_t		   count,
 			uint32_t		   keep,
+			bool			   keep_ties,
 			uint32_t		  *out_indices,
 			Distance		  *out_distances);
 } VsStorageOps;
@@ -175,6 +184,7 @@ vs_storage_rerank(
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
 		uint32_t		   keep,
+		bool			   keep_ties,
 		uint32_t		  *out_indices,
 		Distance		  *out_distances)
 {
@@ -185,6 +195,7 @@ vs_storage_rerank(
 			candidates,
 			count,
 			keep,
+			keep_ties,
 			out_indices,
 			out_distances);
 }

@@ -74,9 +74,9 @@ SELECT array_agg(id) AS index_top20 FROM (
     SELECT id FROM tie_break_test
     ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8), id
     LIMIT 20) t;
-                       index_top20                       
----------------------------------------------------------
- {1,2,4,6,8,9,11,13,15,16,17,18,20,22,23,24,25,27,29,30}
+                     index_top20                      
+------------------------------------------------------
+ {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}
 (1 row)
 
 -- Stated as a property, so it stays meaningful even where the scan
@@ -89,7 +89,7 @@ SELECT count(*) AS correct_of_20 FROM (
 WHERE id <= 20;
  correct_of_20 
 ---------------
-            13
+            20
 (1 row)
 
 -- Paging. Page 1 sizes the scan for 20 rows and page 2 for 40, so the
@@ -107,7 +107,7 @@ SELECT count(*) AS rows_on_both_pages FROM (
     SELECT id FROM tie_break_page2) d;
  rows_on_both_pages 
 --------------------
-                  7
+                  0
 (1 row)
 
 -- WITH TIES asks for the rows tying with the last one, which needs the
@@ -118,7 +118,7 @@ SELECT count(*) AS with_ties_rows FROM (
     FETCH FIRST 5 ROWS WITH TIES) t;
  with_ties_rows 
 ----------------
-             10
+             30
 (1 row)
 
 -- Control: no tie-breaker, so nothing above the scan can use ties and
@@ -133,25 +133,27 @@ SELECT count(*) AS plain_rows FROM (
          20
 (1 row)
 
--- The reach is the rerank pool. Lowered to the query's own k it leaves
--- no room beyond k for a tied run, so tie-breaking stops reaching past
--- it -- the documented cost of the setting.
---
--- Stated as a property rather than a count of matching ids: which rows
--- a cut run leaves behind has no defined order, so an exact count would
--- pin something no scan order guarantees. What must hold is that the
--- query still returns its 20 rows, and that they no longer have to be
--- the 20 the tie-breaker asks for.
-SET prism.rerank_pool = 1;
-SELECT count(*) AS rows_tiny_pool,
-       count(*) FILTER (WHERE id <= 20) <= 20 AS at_most_the_correct_20
-FROM (
+-- The reach is the rerank pool. WITH TIES asks for the whole run, so
+-- the rows it returns measure how far the run survived: the default
+-- pool holds all 30, a pool lowered to the query's own k leaves no room
+-- past k and returns 20. That is the documented cost of the setting.
+SELECT count(*) AS with_ties_default_pool FROM (
     SELECT id FROM tie_break_test
-    ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8), id
-    LIMIT 20) t;
- rows_tiny_pool | at_most_the_correct_20 
-----------------+------------------------
-             20 | t
+    ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8)
+    FETCH FIRST 20 ROWS WITH TIES) t;
+ with_ties_default_pool 
+------------------------
+                     30
+(1 row)
+
+SET prism.rerank_pool = 1;
+SELECT count(*) AS with_ties_tiny_pool FROM (
+    SELECT id FROM tie_break_test
+    ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8)
+    FETCH FIRST 20 ROWS WITH TIES) t;
+ with_ties_tiny_pool 
+---------------------
+                  20
 (1 row)
 
 RESET prism.rerank_pool;

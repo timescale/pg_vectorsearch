@@ -647,6 +647,7 @@ prism_query_execute(
 		uint32_t		 nprobe,
 		VsDistanceMode	 mode,
 		bool			 rerank,
+		bool			 keep_ties,
 		PrismQueryStats *stats)
 {
 	if (k > qs->max_k)
@@ -658,6 +659,32 @@ prism_query_execute(
 	 * resetting first and assigning k afterwards left the heap sized for
 	 * the previous k. */
 	vs_topk_reset_to_k(&qs->topk, k);
+
+	/*
+	 * Only the rerank can tell a real tie from two estimates that happen
+	 * to meet, so without it the result is cut to k whatever the caller
+	 * asked for. Collecting a run nobody will read would buffer every
+	 * equal-distance posting for nothing.
+	 */
+	VsStorage *ps			= qs->index->posting_storage;
+	bool	   can_rerank	= rerank && ps != NULL && ps->ops->rerank != NULL;
+	bool	   collect_ties = keep_ties && can_rerank;
+
+	/*
+	 * The run has to survive the cluster scan to reach the rerank: a
+	 * zero error bound puts tied rows exactly on the threshold.
+	 *
+	 * This is where the memory goes unbounded. Every tied row is
+	 * buffered, so a query over many duplicate vectors holds the whole
+	 * run, and neither work_mem nor prism.rerank_pool limits that --
+	 * the first sizes k, the second caps only what is reranked.
+	 *
+	 * Bounding it properly means not buffering the run at all: scan
+	 * strictly to find the k-th distance, then make a second pass that
+	 * emits rows at that distance one at a time. Rows equal on distance
+	 * need no comparing, so that pass needs no buffer. Not done here.
+	 */
+	qs->topk.keep_ties = collect_ties;
 
 	/* Probe expansion: route extra leaf candidates so phase A of
 	 * scan_clusters can pick the best `nprobe` by exact centroid
@@ -726,8 +753,7 @@ prism_query_execute(
 	uint64_t t2 = prism_query_now_ns();
 
 	/* Rerank with exact distances if enabled and storage supports it */
-	VsStorage *ps = qs->index->posting_storage;
-	if (rerank && ncands > 0 && ps != NULL && ps->ops->rerank != NULL)
+	if (can_rerank && ncands > 0)
 	{
 		qs->nresults = vs_storage_rerank(
 				ps,
@@ -736,11 +762,17 @@ prism_query_execute(
 				qs->candidates,
 				ncands,
 				k,
+				collect_ties,
 				qs->result_order,
 				qs->result_dists);
-		/* A rerank can keep candidates tied at the k-th distance,
-		 * but result consumers size their buffers to k. */
-		if (qs->nresults > k)
+		/*
+		 * A rerank returns the survivors of its own threshold, which can
+		 * exceed k where candidates tie at the k-th distance. Under
+		 * keep_ties that run is the point: the caller breaks the tie on
+		 * a column the index cannot see, and can only order rows it is
+		 * given. Otherwise nothing above can use them, so clamp.
+		 */
+		if (!collect_ties && qs->nresults > k)
 			qs->nresults = k;
 	}
 	else

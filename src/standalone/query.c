@@ -208,10 +208,18 @@ exec_paged(
 		uint32_t	  *result_ids)
 {
 	VsMemCtx old = vs_memctx_switch(ctx->memctx);
-	prism_query_execute(&ctx->search, query, k, nprobe, mode, rerank, NULL);
+	/*
+	 * No ties: result_ids belongs to the caller and carries no length,
+	 * so the k rows it asked for are the most that may be written. A
+	 * caller wanting a tied run would have to pass its capacity.
+	 */
+	prism_query_execute(
+			&ctx->search, query, k, nprobe, mode, rerank, false, NULL);
 	vs_memctx_switch(old);
 
 	uint32_t nresults = ctx->search.nresults;
+	if (nresults > k)
+		nresults = k;
 	for (uint32_t i = 0; i < nresults; i++)
 	{
 		uint32_t ci	  = ctx->search.result_order[i];

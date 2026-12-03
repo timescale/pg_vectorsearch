@@ -371,6 +371,7 @@ pg_rerank(
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
 		uint32_t		   keep,
+		bool			   keep_ties,
 		uint32_t		  *out_indices,
 		Distance		  *out_distances)
 {
@@ -397,6 +398,7 @@ pg_rerank(
 
 	VsTopK topk;
 	vs_topk_init(&topk, keep);
+	topk.keep_ties = keep_ties;
 
 	Assert(s->snapshot != NULL);
 	TupleTableSlot *slot = table_slot_create(s->rel, NULL);
@@ -453,6 +455,9 @@ pg_rerank(
 	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
 	uint32_t	 nresults;
 	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
+
+	if (keep_ties)
+		nresults = vs_topk_ties_at(entries, nresults, keep);
 
 	for (uint32_t i = 0; i < nresults; i++)
 	{
@@ -523,6 +528,7 @@ pg_rerank_readstream(
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
 		uint32_t		   keep,
+		bool			   keep_ties,
 		uint32_t		  *out_indices,
 		Distance		  *out_distances)
 {
@@ -544,6 +550,7 @@ pg_rerank_readstream(
 
 	VsTopK topk;
 	vs_topk_init(&topk, keep);
+	topk.keep_ties = keep_ties;
 
 	RerankStreamState state = {
 			.candidates = candidates,
@@ -614,6 +621,9 @@ pg_rerank_readstream(
 	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
 	uint32_t	 nresults;
 	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
+
+	if (keep_ties)
+		nresults = vs_topk_ties_at(entries, nresults, keep);
 
 	for (uint32_t i = 0; i < nresults; i++)
 	{

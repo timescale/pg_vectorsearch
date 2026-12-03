@@ -70,7 +70,33 @@ typedef struct VsTopK
 	uint32_t	 cand_count;	/* buffered candidates */
 	uint32_t	 cand_capacity; /* allocated capacity */
 	uint32_t	 cur_src;		/* diagnostic: rank stamped onto inserts */
-	VsMemCtx	 memctx;		/* owning context for all allocations */
+	/*
+	 * Admit a candidate whose lower bound is level with the threshold,
+	 * instead of only one strictly below it. Such a candidate can never
+	 * beat the k-th, only tie it, so this matters just where the caller
+	 * breaks ties on something this collection cannot see. Off by
+	 * default: retaining a run nothing can use costs memory for nothing.
+	 *
+	 * Set it before the first insert; eff_threshold is derived from it.
+	 *
+	 * Limitation: the run it retains is not bounded. The candidate
+	 * buffer grows with however many rows tie, and work_mem does not
+	 * cover it -- work_mem sizes k, and the rerank pool caps what is
+	 * reranked, neither of which limits what is buffered during the
+	 * scan. A query over a large run of duplicate vectors can therefore
+	 * hold far more than its settings suggest. Leaving it off, which is
+	 * every query without a tie-breaker, keeps the old behaviour and
+	 * the old memory profile exactly.
+	 */
+	bool keep_ties;
+	/*
+	 * vs_topk_threshold's value, maintained on every change to the heap
+	 * root or to ub_count rather than recomputed per read. Keeping the
+	 * mode out of the comparison is what makes it free: the read is one
+	 * load, and the hot insert path is identical whichever mode is set.
+	 */
+	Distance eff_threshold;
+	VsMemCtx memctx; /* owning context for all allocations */
 
 	/* Id -> heap position map for vs_topk_insert's dedup lookup, built
 	 * on the first deduping insert. */
@@ -148,9 +174,7 @@ vs_topk_insert(VsTopK *topk, Distance distance, Distance error, uint64_t id);
 static inline Distance
 vs_topk_threshold(const VsTopK *topk)
 {
-	if (topk->ub_count < topk->k)
-		return INFINITY;
-	return topk->ub_heap[0];
+	return topk->eff_threshold;
 }
 
 /*
@@ -167,6 +191,17 @@ void vs_topk_extract_sorted_capped(
 		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out, uint32_t cap);
 void vs_topk_extract_sorted(
 		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out);
+
+/*
+ * Rows to return from a distance-sorted result when the caller breaks
+ * ties on something this collection cannot see: `keep`, extended
+ * through the run of entries sharing the keep-th distance.
+ *
+ * Cutting that run would hand the caller an arbitrary part of it, and
+ * ordering part of a run decides nothing. Returns n when the run
+ * reaches the end, or keep when nothing ties.
+ */
+uint32_t vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep);
 
 /* As above, but skips the duplicate-id pass; ids must be unique. */
 void vs_topk_extract_sorted_unique(
