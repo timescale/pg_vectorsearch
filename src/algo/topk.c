@@ -193,6 +193,55 @@ ub_sift_down(HeapArrays h, uint32_t count, uint32_t i, bool track)
 	}
 }
 
+/*
+ * Recompute the cached threshold. Call after any change to the heap root
+ * or to ub_count; topk_assert_threshold checks debug builds for a miss.
+ *
+ * keep_ties wants a candidate level with the worst kept bound admitted
+ * rather than rejected. Loosening the comparison would put the mode in
+ * the hot path, so raise the threshold to the next representable float
+ * instead. Nothing lies between the two, so the unchanged strict
+ * comparison admits exactly the boundary and nothing beyond it.
+ */
+static inline void
+topk_refresh_threshold(VsTopK *topk)
+{
+	if (topk->ub_count < topk->k)
+	{
+		topk->eff_threshold = INFINITY;
+		return;
+	}
+
+	/* The heap keeps the k smallest upper bounds and orders them
+	 * largest-first, so its head is the worst bound still kept. Nothing
+	 * worse than that can displace any of the k, which is what makes it
+	 * the threshold. */
+	Distance worst_ub = topk->ub_heap[0];
+
+	topk->eff_threshold = topk->keep_ties ? nextafterf(worst_ub, INFINITY)
+										  : worst_ub;
+}
+
+#ifdef USE_ASSERT_CHECKING
+/* The cached threshold must equal what a fresh computation would give. */
+static inline void
+topk_assert_threshold(const VsTopK *topk)
+{
+	Distance want = INFINITY;
+
+	if (topk->ub_count >= topk->k)
+	{
+		want = topk->ub_heap[0];
+		if (topk->keep_ties)
+			want = nextafterf(want, INFINITY);
+	}
+	Assert(topk->eff_threshold == want ||
+		   (isinf(topk->eff_threshold) && isinf(want)));
+}
+#else
+#define topk_assert_threshold(topk) ((void)0)
+#endif
+
 /* Add an id that isn't in the heap. It is appended while the heap holds
  * fewer than k entries and otherwise replaces the root if ub beats it. */
 __attribute__((always_inline)) static inline void
@@ -206,6 +255,7 @@ ub_insert(VsTopK *topk, Distance ub, uint64_t id, bool track)
 		if (track)
 			map_add(topk, id, i);
 		ub_sift_up(heap_arrays(topk), i, track);
+		topk_refresh_threshold(topk);
 	}
 	else if (ub < topk->ub_heap[0])
 	{
@@ -216,6 +266,7 @@ ub_insert(VsTopK *topk, Distance ub, uint64_t id, bool track)
 		if (track)
 			map_add(topk, id, 0);
 		ub_sift_down(heap_arrays(topk), topk->ub_count, 0, track);
+		topk_refresh_threshold(topk);
 	}
 }
 
@@ -257,7 +308,9 @@ vs_topk_init(VsTopK *topk, uint32_t k)
 	topk->cand_count	= 0;
 	topk->cand_capacity = cap;
 	/* Stamped onto every insert; only the query scan ever sets it. */
-	topk->cur_src = 0;
+	topk->cur_src	= 0;
+	topk->keep_ties = false;
+	topk_refresh_threshold(topk);
 
 	topk->map_ids	= NULL;
 	topk->map_pos	= NULL;
@@ -351,6 +404,7 @@ vs_topk_reset_to_k(VsTopK *topk, uint32_t k)
 	topk->k			 = k;
 	topk->ub_count	 = 0;
 	topk->cand_count = 0;
+	topk_refresh_threshold(topk);
 }
 
 void
@@ -360,11 +414,20 @@ vs_topk_insert_unique(
 	Distance lb = distance - error;
 	Distance ub = distance + error;
 
-	/* Prune: lower bound exceeds threshold. Written NaN-safe: a NaN
-	 * estimate (e.g. a zero vector normalized for cosine) fails every
-	 * comparison, so the naive lb >= threshold guard would admit it --
-	 * and one NaN upper bound in the heap corrupts the threshold for
-	 * the rest of the scan. */
+	/*
+	 * Prune: lower bound is worse than the threshold. A bound level with
+	 * it is admitted, so a run of rows the estimates cannot separate
+	 * stays whole -- cutting it mid-run hands an arbitrary part of it to
+	 * whatever orders the results. Exact equality needs identical codes
+	 * and identical error, so this admits duplicates rather than merely
+	 * close neighbours.
+	 *
+	 * Written NaN-safe: a NaN estimate (e.g. a zero vector normalized for
+	 * cosine) fails every comparison, so the negated form rejects it. One
+	 * NaN upper bound in the heap corrupts the threshold for the rest of
+	 * the scan.
+	 */
+	topk_assert_threshold(topk);
 	if (!(lb < vs_topk_threshold(topk)))
 		return;
 
@@ -406,11 +469,20 @@ vs_topk_insert(VsTopK *topk, Distance distance, Distance error, uint64_t id)
 	Distance lb = distance - error;
 	Distance ub = distance + error;
 
-	/* Prune: lower bound exceeds threshold. Written NaN-safe: a NaN
-	 * estimate (e.g. a zero vector normalized for cosine) fails every
-	 * comparison, so the naive lb >= threshold guard would admit it --
-	 * and one NaN upper bound in the heap corrupts the threshold for
-	 * the rest of the scan. */
+	/*
+	 * Prune: lower bound is worse than the threshold. A bound level with
+	 * it is admitted, so a run of rows the estimates cannot separate
+	 * stays whole -- cutting it mid-run hands an arbitrary part of it to
+	 * whatever orders the results. Exact equality needs identical codes
+	 * and identical error, so this admits duplicates rather than merely
+	 * close neighbours.
+	 *
+	 * Written NaN-safe: a NaN estimate (e.g. a zero vector normalized for
+	 * cosine) fails every comparison, so the negated form rejects it. One
+	 * NaN upper bound in the heap corrupts the threshold for the rest of
+	 * the scan.
+	 */
+	topk_assert_threshold(topk);
 	if (!(lb < vs_topk_threshold(topk)))
 		return;
 
@@ -429,6 +501,7 @@ vs_topk_insert(VsTopK *topk, Distance distance, Distance error, uint64_t id)
 		{
 			topk->ub_heap[i] = ub;
 			ub_sift_down(heap_arrays(topk), topk->ub_count, i, true);
+			topk_refresh_threshold(topk);
 		}
 		goto append;
 	}
@@ -594,6 +667,21 @@ vs_topk_extract_sorted_capped(
 		qsort(results, sel, sizeof(VsTopKEntry), cmp_by_distance);
 
 	*count_out = dedup_sorted_prefix(results, sel, cap);
+}
+
+uint32_t
+vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep)
+{
+	if (keep == 0 || keep >= n)
+		return n;
+
+	Distance last = sorted[keep - 1].distance;
+	uint32_t out  = keep;
+
+	while (out < n && sorted[out].distance == last)
+		out++;
+
+	return out;
 }
 
 /*

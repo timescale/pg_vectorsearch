@@ -143,6 +143,7 @@ aps_rerank(
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
 		uint32_t		   keep,
+		bool			   keep_ties,
 		uint32_t		  *out_indices,
 		Distance		  *out_distances)
 {
@@ -152,6 +153,7 @@ aps_rerank(
 		return 0;
 
 	vs_topk_reset_to_k(&s->rerank_topk, keep);
+	s->rerank_topk.keep_ties = keep_ties;
 
 	for (uint32_t i = 0; i < count; i++)
 	{
@@ -191,9 +193,22 @@ aps_rerank(
 				s->memctx, (size_t)s->rerank_cap * sizeof(VsTopKEntry));
 	}
 
+	/* The capped extract narrows with a quickselect instead of sorting
+	 * every survivor, so it stays the default. It cuts at keep though,
+	 * which would undo keep_ties, so a tied run extracts uncapped and
+	 * is trimmed to the run instead. */
 	uint32_t nresults;
-	vs_topk_extract_sorted_capped(
-			&s->rerank_topk, s->rerank_entries, &nresults, keep);
+	if (keep_ties)
+	{
+		vs_topk_extract_sorted_unique(
+				&s->rerank_topk, s->rerank_entries, &nresults);
+		nresults = vs_topk_ties_at(s->rerank_entries, nresults, keep);
+	}
+	else
+	{
+		vs_topk_extract_sorted_capped(
+				&s->rerank_topk, s->rerank_entries, &nresults, keep);
+	}
 
 	for (uint32_t i = 0; i < nresults; i++)
 	{

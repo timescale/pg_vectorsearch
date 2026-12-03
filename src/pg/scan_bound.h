@@ -22,8 +22,18 @@ void prism_scan_bound_init(void);
  * Rows this scan should size its top-k for, already seeded for any filter
  * the executor applies above it. 0 when the scan does not run under a
  * usable LIMIT, in which case the caller keeps its default sizing.
+ *
+ * Sets *keep_ties when the node that consumes the rows can order a run
+ * of rows the index ranks equally -- an Incremental Sort breaking the
+ * tie on another column, or a WITH TIES limit. Both need the whole run
+ * rather than the first k of it. Always assigned.
+ *
+ * A scan that gets it buffers the whole run, which work_mem does not
+ * bound; see the keep_ties field in algo/topk.h. Queries without such a
+ * node are unaffected, which is what keeps that cost off the common
+ * path.
  */
-uint32_t prism_scan_bound(IndexScanDesc scan);
+uint32_t prism_scan_bound(IndexScanDesc scan, bool *keep_ties);
 
 /*
  * Inflate a row target for a filter applied above the scan, from the

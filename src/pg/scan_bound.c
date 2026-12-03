@@ -126,7 +126,7 @@ eval_count_expr(
  * LIMIT and the rows the scan must produce, so the descent stops there.
  */
 static IndexScanState *
-find_index_scan_state(PlanState *ps)
+find_index_scan_state(PlanState *ps, bool *sorts_ties)
 {
 	while (ps != NULL)
 	{
@@ -148,8 +148,14 @@ find_index_scan_state(PlanState *ps)
 			 * Presorted on the scan's order, so it reads past the LIMIT only
 			 * to finish a run of rows tying at the boundary. Sizing from the
 			 * LIMIT may cut that run short, as it does for WITH TIES.
+			 *
+			 * It is here because the query asked to order rows the index
+			 * ranks equally, on a column the index does not have. It can
+			 * only order the rows the scan emits, so the scan has to emit
+			 * the whole tied run for the extra sort keys to decide anything.
 			 */
-			ps = outerPlanState(ps);
+			*sorts_ties = true;
+			ps			= outerPlanState(ps);
 			break;
 
 		case T_WindowAggState:
@@ -338,6 +344,7 @@ typedef struct LimitSearch
 {
 	IndexScanDesc scan;
 	uint32_t	  k;
+	bool		  keep_ties;
 } LimitSearch;
 
 /*
@@ -356,14 +363,25 @@ limit_walker(PlanState *ps, void *context)
 
 	if (IsA(ps, LimitState))
 	{
-		IndexScanState *iss = find_index_scan_state(outerPlanState(ps));
-		int64			total;
+		bool			sorts_ties = false;
+		IndexScanState *iss =
+				find_index_scan_state(outerPlanState(ps), &sorts_ties);
+		int64 total;
 
 		if (iss != NULL && iss->iss_ScanDesc == search->scan &&
 			iss->iss_NumOrderByKeys > 0 &&
 			limit_total_rows((LimitState *)ps, &total))
 		{
 			search->k = size_top_k(iss, total);
+
+			/*
+			 * WITH TIES asks for the rows tying with the last one, so the
+			 * scan has to emit them for the Limit to return them. Same need
+			 * as a tie-breaking sort, reached a different way.
+			 */
+			search->keep_ties = sorts_ties ||
+								((Limit *)ps->plan)->limitOption ==
+										LIMIT_OPTION_WITH_TIES;
 			return true; /* this scan's Limit is resolved */
 		}
 	}
@@ -372,14 +390,16 @@ limit_walker(PlanState *ps, void *context)
 }
 
 uint32_t
-prism_scan_bound(IndexScanDesc scan)
+prism_scan_bound(IndexScanDesc scan, bool *keep_ties)
 {
 	QueryDesc *qd = vs_active_query_desc;
+
+	*keep_ties = false;
 
 	if (qd == NULL || qd->planstate == NULL || qd->estate == NULL)
 		return 0; /* no executor above us: keep the default sizing */
 
-	LimitSearch search = {.scan = scan, .k = 0};
+	LimitSearch search = {.scan = scan, .k = 0, .keep_ties = false};
 
 	/*
 	 * The main tree, then the plan trees hanging off the EState: CTE
@@ -396,6 +416,7 @@ prism_scan_bound(IndexScanDesc scan)
 				break;
 	}
 
+	*keep_ties = search.keep_ties;
 	return search.k;
 }
 

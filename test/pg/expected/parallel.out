@@ -252,30 +252,37 @@ DROP TABLE relstats;
 --
 -- exact_check builds the index from a definition tail, collects the index
 -- top-10 (forcing an index scan, probing all lists) and the seqscan top-10 for
--- the same probe, and returns whether the two id sets match.
+-- the same probe, and returns whether the two agree.
+--
+-- It compares distances, not ids. Rows equidistant from the query have no
+-- defined order between them, so where such a run straddles the LIMIT more
+-- than one set of ids is a correct top-10 and the index need not pick the
+-- same one the seqscan did. The distances are identical either way, so this
+-- accepts any correct answer while still rejecting a missed neighbour, whose
+-- distance differs.
 CREATE FUNCTION exact_check(tbl text, idxdef text, q text,
                             op text DEFAULT '<->')
     RETURNS bool LANGUAGE plpgsql AS $$
 DECLARE
-    idx_ids int[];
-    seq_ids int[];
+    idx_dists float8[];
+    seq_dists float8[];
 BEGIN
     EXECUTE format('CREATE INDEX ex_idx ON %I USING prism %s', tbl, idxdef);
     SET LOCAL enable_seqscan = off;
     SET LOCAL prism.nprobe = 10000; -- >= nlist for these tables: probe all
     EXECUTE format(
-        'SELECT array_agg(id ORDER BY id) FROM '
-        '(SELECT id FROM %I ORDER BY v %s %L LIMIT 10) t', tbl, op, q)
-        INTO idx_ids;
+        'SELECT array_agg(d ORDER BY d) FROM '
+        '(SELECT v %s %L AS d FROM %I ORDER BY d LIMIT 10) t', op, q, tbl)
+        INTO idx_dists;
     SET LOCAL enable_seqscan = on;
     SET LOCAL enable_indexscan = off;
     EXECUTE format(
-        'SELECT array_agg(id ORDER BY id) FROM '
-        '(SELECT id FROM %I ORDER BY v %s %L LIMIT 10) t', tbl, op, q)
-        INTO seq_ids;
+        'SELECT array_agg(d ORDER BY d) FROM '
+        '(SELECT v %s %L AS d FROM %I ORDER BY d LIMIT 10) t', op, q, tbl)
+        INTO seq_dists;
     SET LOCAL enable_indexscan = on;
     EXECUTE 'DROP INDEX ex_idx';
-    RETURN idx_ids = seq_ids;
+    RETURN idx_dists = seq_dists;
 END $$;
 -- 50 well-separated points on a line; the 10 nearest to [0.5,0,0] are ids 1..10
 -- (strictly increasing distance, gaps of 1.0), so quantization cannot reorder

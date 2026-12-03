@@ -797,6 +797,68 @@ TEST(paged_serial_samples_nonzero_cosine_vectors)
  * Raising nprobe one step at a time asks for a slightly larger buffer on
  * every query, which is the case that would pile them up.
  */
+TEST(tie_collection_needs_the_rerank)
+{
+	/* Identical vectors score identically with no error, so every one
+	 * after the k-th arrives level with the threshold. keep_ties
+	 * decides whether they are buffered.
+	 *
+	 * Without the rerank there is nothing to separate a real tie from
+	 * two estimates that happen to meet, so the result is cut to k
+	 * either way and the run must not be collected. Asserting the
+	 * buffer rather than the result count is the point: the result is
+	 * k whether or not the gate works. */
+	uint32_t dim = 8, nvecs = 512, nlist = 4, k = 10;
+	float	*vecs = vs_alloc((size_t)nvecs * dim * sizeof(float));
+
+	memset(vecs, 0, (size_t)nvecs * dim * sizeof(float));
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	float			query[8] = {0};
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	/* Ties wanted and the rerank available: the run is collected. */
+	prism_query_execute(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			true,
+			NULL);
+	uint32_t with_rerank = qs.topk.cand_count;
+
+	/* Ties wanted but no rerank: nothing above can use them. */
+	prism_query_execute(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			false,
+			true,
+			NULL);
+	uint32_t without_rerank = qs.topk.cand_count;
+
+	ASSERT_TRUE(with_rerank > k, "the tied run is collected for a rerank");
+	ASSERT_TRUE(without_rerank <= k, "no rerank, so no run is buffered");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 TEST(spilled_probe_buffer_grows_geometrically)
 {
 	uint32_t dim = 2048, nvecs = 320, nlist = 64, k = 5;
@@ -818,7 +880,14 @@ TEST(spilled_probe_buffer_grows_geometrically)
 
 	for (uint32_t nprobe = 1; nprobe <= nlist / 2; nprobe++)
 		prism_query_execute(
-				&qs, vecs, k, nprobe, VS_DISTANCE_MODE_ASYMMETRIC, true, NULL);
+				&qs,
+				vecs,
+				k,
+				nprobe,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				NULL);
 
 	ASSERT_TRUE(qs.probe_refs_cap > 0, "the probe set was expanded");
 	size_t buffer = (size_t)qs.probe_refs_cap *
@@ -867,6 +936,7 @@ TEST(spilled_probe_buffer_cap_keeps_results)
 				nprobe,
 				VS_DISTANCE_MODE_ASYMMETRIC,
 				true,
+				false,
 				NULL);
 		uint32_t m = prism_query_execute(
 				&capped,
@@ -875,6 +945,7 @@ TEST(spilled_probe_buffer_cap_keeps_results)
 				nprobe,
 				VS_DISTANCE_MODE_ASYMMETRIC,
 				true,
+				false,
 				NULL);
 
 		ASSERT_EQ(n, m, "the cap does not change the candidate count");
@@ -1214,13 +1285,18 @@ TEST(storage_rerank_clamps_tied_survivors)
 	uint32_t dim = 8, nvecs = 1000, keep = 2;
 	float	*vecs = make_vectors(nvecs, dim, 23);
 
-	/* Squared L2 from the zero query: 9, 2.25, 2.25 (tie), 1. Only
-	 * these four become candidates; the rest just feeds the build. */
+	/* Squared L2 from the zero query: 1, 2.25, 2.25 (tie), 9. Only
+	 * these four become candidates; the rest just feeds the build.
+	 *
+	 * Best first, so that by the time the second tied row arrives the
+	 * threshold already sits at its distance. Admitting it is then the
+	 * behaviour under test, rather than something the arrival order
+	 * would have allowed anyway. */
 	memset(vecs, 0, 4 * dim * sizeof(float));
-	vecs[0 * dim] = 3.0f;
+	vecs[0 * dim] = 1.0f;
 	vecs[1 * dim] = 1.5f;
 	vecs[2 * dim] = 1.5f;
-	vecs[3 * dim] = 1.0f;
+	vecs[3 * dim] = 3.0f;
 
 	PrismIndexConfig config = {
 			.nlist		   = 10,
@@ -1234,9 +1310,8 @@ TEST(storage_rerank_clamps_tied_survivors)
 
 	float query[8] = {0};
 
-	/* Worst exact distance first, so both ties are admitted while
-	 * the threshold still sits above them. The non-zero error makes
-	 * the rerank recompute exact distances from the stored vectors. */
+	/* The non-zero error makes the rerank recompute exact distances
+	 * from the stored vectors. */
 	uint32_t	ncand = 4;
 	VsTopKEntry candidates[4];
 	for (uint32_t i = 0; i < ncand; i++)
@@ -1257,12 +1332,31 @@ TEST(storage_rerank_clamps_tied_survivors)
 			candidates,
 			ncand,
 			keep,
+			false,
 			order,
 			dists);
 
 	ASSERT_EQ(n, keep, "ties at the keep-th distance are clamped");
 	ASSERT_TRUE(dists[0] == 1.0f, "best exact distance first");
 	ASSERT_TRUE(dists[1] == 2.25f, "one of the tied pair second");
+
+	/* Under keep_ties the pair straddling the keep-th distance comes
+	 * back whole, so a caller sorting on another column sees both. */
+	n = vs_storage_rerank(
+			idx->base.posting_storage,
+			query,
+			dim,
+			candidates,
+			ncand,
+			keep,
+			true,
+			order,
+			dists);
+
+	ASSERT_EQ(3, n, "keep_ties returns the run straddling keep");
+	ASSERT_TRUE(dists[0] == 1.0f, "best exact distance still first");
+	ASSERT_TRUE(dists[1] == 2.25f, "both tied rows follow it");
+	ASSERT_TRUE(dists[2] == 2.25f, "both tied rows follow it");
 
 	prism_index_destroy(idx);
 }
@@ -1313,6 +1407,7 @@ TEST(storage_rerank_grows_tied_scratch)
 			 candidates,
 			 ncand,
 			 keep,
+			 false,
 			 order,
 			 dists);
 
@@ -1339,6 +1434,7 @@ stub_rerank_returns_extra(
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
 		uint32_t		   keep,
+		bool			   keep_ties,
 		uint32_t		  *out_indices,
 		Distance		  *out_distances)
 {
@@ -1348,6 +1444,7 @@ stub_rerank_returns_extra(
 	(void)query;
 	(void)dim;
 	(void)candidates;
+	(void)keep_ties;
 	for (uint32_t i = 0; i < n; i++)
 	{
 		out_indices[i]	 = i;

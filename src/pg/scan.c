@@ -179,6 +179,11 @@ typedef struct PrismScanState
 	/* Rows the enclosing LIMIT will pull, 0 when unknown */
 	uint32_t scan_bound;
 
+	/* Something above the scan breaks ties on a column the index cannot
+	 * see, so the whole run of rows tying at the top-k edge has to be
+	 * emitted for it to order (see scan_bound.c). */
+	bool keep_ties;
+
 	/* PG storage (index page I/O) */
 	VsPgStorage storage;
 
@@ -329,7 +334,7 @@ prism_rescan(
 	 * re-derives its own bound per rescan for the same reason ("in case
 	 * this is a rescan and the previous time we got a different result").
 	 */
-	ss->scan_bound = prism_scan_bound(scan);
+	ss->scan_bound = prism_scan_bound(scan, &ss->keep_ties);
 }
 
 /*
@@ -557,6 +562,7 @@ execute_search(IndexScanDesc scan)
 			nprobe,
 			(VsDistanceMode)prism_distance_mode,
 			prism_rerank,
+			ss->keep_ties,
 			&qstats);
 
 	ss->stats.clusters_scanned		  = qstats.clusters_scanned;

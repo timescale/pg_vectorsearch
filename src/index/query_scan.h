@@ -146,9 +146,15 @@ void prism_query_state_cleanup(PrismQueryState *qs);
  * Normalizes the query (cosine), runs beam search over centroids,
  * scans posting lists, and collects approximate candidates.
  *
- * Returns: number of candidates.
- * Results are in qs->candidates[0..return_count), sorted by
- * distance ascending. The caller owns reranking (if any).
+ * keep_ties returns the whole run of rows sharing the k-th exact
+ * distance rather than cutting it at k, for a caller that breaks ties
+ * on something the index cannot see (ORDER BY distance, id). It needs
+ * exact distances, so it does nothing without rerank. The extra rows
+ * are bounded by the rerank pool.
+ *
+ * Returns: number of candidates, at most k unless keep_ties pushed a
+ * tied run past it. Results are in qs->candidates[0..return_count),
+ * sorted by distance ascending. The caller owns reranking (if any).
  */
 uint32_t prism_query_execute(
 		PrismQueryState *qs,
@@ -157,6 +163,7 @@ uint32_t prism_query_execute(
 		uint32_t		 nprobe,
 		VsDistanceMode	 mode,
 		bool			 rerank,
+		bool			 keep_ties,
 		PrismQueryStats *stats);
 
 /* Cap the exact-rerank candidate pool: 0 = automatic (3 * k *

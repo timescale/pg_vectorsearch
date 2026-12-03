@@ -386,7 +386,13 @@ _PG_init(void)
 			"query's k, so results are never truncated. Every candidate "
 			"in the pool costs one random heap fetch, so this is the "
 			"first setting to lower where the heap does not fit in "
-			"memory.",
+			"memory. It also bounds how far a tie-breaker reaches: "
+			"ORDER BY distance, id can only order rows the scan emits, "
+			"and a run of equally distant rows longer than the pool is "
+			"cut, so lowering this trades tie-breaking for fewer heap "
+			"fetches. It does not bound what the scan buffers to find "
+			"that run, which grows with the number of tied rows and is "
+			"not covered by work_mem.",
 			&prism_rerank_pool,
 			0,
 			-1,

@@ -457,9 +457,10 @@ TEST(topk_all_equal_distances)
 	uint32_t	count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
-	/* With zero error: ub=42 for all. threshold=42.
-	 * lb=42 >= threshold=42 → later entries pruned.
-	 * Only the first 5 (before threshold fills) survive. */
+	/* With zero error every entry has lb = ub = 42, so once the heap
+	 * holds k the threshold is 42 and each later entry arrives level
+	 * with it. Level is rejected by default: a run nothing can use is
+	 * not worth the memory. topk_keep_ties_* covers the opt-in. */
 	ASSERT_EQ(5, count, "should extract 5");
 
 	for (uint32_t i = 0; i < count; i++)
@@ -470,6 +471,134 @@ TEST(topk_all_equal_distances)
 				1e-6f,
 				"all distances should be equal");
 	}
+	vs_topk_cleanup(&topk);
+}
+
+/* ----------------------------------------------------------------
+ * vs_topk_ties_at: keep, extended through the run at the boundary
+ * ---------------------------------------------------------------- */
+
+TEST(topk_ties_at_extends_through_the_run)
+{
+	/* keep = 2 lands inside the run of 3.0s, so all of it is kept:
+	 * ordering part of a run on another column decides nothing. */
+	VsTopKEntry e[6] = {
+			{.distance = 1.0f},
+			{.distance = 3.0f},
+			{.distance = 3.0f},
+			{.distance = 3.0f},
+			{.distance = 4.0f},
+			{.distance = 5.0f},
+	};
+
+	ASSERT_EQ(4, vs_topk_ties_at(e, 6, 2), "run at the boundary kept whole");
+	ASSERT_EQ(4, vs_topk_ties_at(e, 6, 3), "same run from inside it");
+	ASSERT_EQ(4, vs_topk_ties_at(e, 6, 4), "boundary at the run's end");
+	ASSERT_EQ(1, vs_topk_ties_at(e, 6, 1), "nothing ties with the first");
+	ASSERT_EQ(5, vs_topk_ties_at(e, 6, 5), "singleton boundary");
+}
+
+TEST(topk_ties_at_edges)
+{
+	VsTopKEntry e[3] = {
+			{.distance = 2.0f},
+			{.distance = 2.0f},
+			{.distance = 2.0f},
+	};
+
+	ASSERT_EQ(3, vs_topk_ties_at(e, 3, 1), "one run covering everything");
+	ASSERT_EQ(3, vs_topk_ties_at(e, 3, 5), "keep past the end clamps");
+	ASSERT_EQ(3, vs_topk_ties_at(e, 3, 0), "keep of zero returns all");
+	ASSERT_EQ(0, vs_topk_ties_at(e, 0, 2), "empty stays empty");
+}
+
+TEST(topk_keep_ties_retains_the_boundary_run)
+{
+	/* Same shape as topk_all_equal_distances, opted in: every entry
+	 * arrives level with the threshold once the heap is full, and all
+	 * of them are kept. */
+	VsTopK topk;
+	vs_topk_init(&topk, 5);
+	topk.keep_ties = true;
+
+	for (uint32_t i = 0; i < 10; i++)
+		vs_topk_insert(&topk, 42.0f, 0.0f, i);
+
+	VsTopKEntry results[32];
+	uint32_t	count;
+	vs_topk_extract_sorted(&topk, results, &count);
+
+	ASSERT_EQ(10, count, "the run level with the threshold is kept whole");
+	vs_topk_cleanup(&topk);
+}
+
+TEST(topk_keep_ties_still_prunes_worse)
+{
+	/* Only level is admitted. Anything strictly worse is still
+	 * rejected, or the buffer would hold every entry scanned. */
+	VsTopK topk;
+	vs_topk_init(&topk, 3);
+	topk.keep_ties = true;
+
+	for (uint32_t i = 0; i < 3; i++)
+		vs_topk_insert(&topk, 10.0f, 0.0f, i);
+	for (uint32_t i = 3; i < 6; i++)
+		vs_topk_insert(&topk, 10.5f, 0.0f, i);
+
+	ASSERT_EQ(3, topk.cand_count, "worse than the threshold still pruned");
+	vs_topk_cleanup(&topk);
+}
+
+TEST(topk_keep_ties_rejects_nan)
+{
+	/* One NaN upper bound in the heap corrupts the threshold for the
+	 * rest of the scan, so the nudged threshold must stay NaN-safe. */
+	VsTopK topk;
+	vs_topk_init(&topk, 4);
+	topk.keep_ties = true;
+
+	vs_topk_insert(&topk, NAN, 0.0f, 1);
+	ASSERT_EQ(0, topk.cand_count, "NaN rejected on an empty heap");
+
+	for (uint32_t i = 0; i < 4; i++)
+		vs_topk_insert(&topk, 1.0f, 0.0f, i + 10);
+	vs_topk_insert(&topk, NAN, 0.0f, 2);
+
+	ASSERT_EQ(4, topk.cand_count, "NaN rejected against a full heap");
+	vs_topk_cleanup(&topk);
+}
+
+TEST(topk_threshold_cache_tracks_the_heap)
+{
+	/* The threshold is cached, so every path that moves the root or
+	 * ub_count has to refresh it. Walk the paths and compare against a
+	 * fresh computation. */
+	VsTopK topk;
+	vs_topk_init(&topk, 3);
+
+	ASSERT_TRUE(isinf(vs_topk_threshold(&topk)), "empty is unbounded");
+
+	vs_topk_insert(&topk, 5.0f, 0.0f, 1);
+	vs_topk_insert(&topk, 7.0f, 0.0f, 2);
+	ASSERT_TRUE(isinf(vs_topk_threshold(&topk)), "unbounded below k");
+
+	vs_topk_insert(&topk, 6.0f, 0.0f, 3);
+	ASSERT_FLOAT_EQ(7.0f, vs_topk_threshold(&topk), 0.0f, "root at k");
+
+	/* Replaces the root. */
+	vs_topk_insert(&topk, 1.0f, 0.0f, 4);
+	ASSERT_FLOAT_EQ(6.0f, vs_topk_threshold(&topk), 0.0f, "root replaced");
+
+	/* Improves an id already in the heap, which can move the root. */
+	vs_topk_insert(&topk, 0.5f, 0.0f, 3);
+	ASSERT_FLOAT_EQ(5.0f, vs_topk_threshold(&topk), 0.0f, "root improved");
+
+	vs_topk_reset(&topk);
+	ASSERT_TRUE(isinf(vs_topk_threshold(&topk)), "reset is unbounded");
+
+	vs_topk_reset_to_k(&topk, 64);
+	ASSERT_TRUE(isinf(vs_topk_threshold(&topk)), "regrow is unbounded");
+
 	vs_topk_cleanup(&topk);
 }
 
