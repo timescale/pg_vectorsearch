@@ -26,6 +26,8 @@ FROM generate_series(1, 25) x, generate_series(1, 25) y;
 -- Sprinkle zero vectors through the heap.
 INSERT INTO zv SELECT 10000 + g, '[0,0,0,0,0,0,0,0]'::vec32
 FROM generate_series(1, 20) g;
+-- A tiny vector is not a zero vector. Its direction (500, 3) is its own.
+INSERT INTO zv VALUES (30000, '[500e-30,3e-30,0,0,0,0,0,0]');
 CREATE INDEX zv_idx ON zv USING prism (v vec32_cosine_ops);
 
 SET prism.nprobe = 64;
@@ -45,10 +47,25 @@ INSERT INTO zv VALUES (20000, '[0,0,0,0,0,0,0,0]');
 INSERT INTO zv VALUES (20001, '[3,500,0,0,0,0,0,0]');
 SELECT id FROM zv ORDER BY v <=> '[3,500,0,0,0,0,0,0]' LIMIT 1;
 
+-- Tiny rows are reachable, whether built into the index or inserted.
+INSERT INTO zv VALUES (30001, '[1e-30,-1e-30,0,0,0,0,0,0]');
+SELECT id FROM zv ORDER BY v <=> '[500,3,0,0,0,0,0,0]' LIMIT 1;
+SELECT id FROM zv ORDER BY v <=> '[1,-1,0,0,0,0,0,0]' LIMIT 1;
+
 -- The zero rows are still physically indexed (entries counted), just
 -- never returned.
 SELECT sum(entry_count) >= 647 AS all_rows_indexed
 FROM prism_posting_pages('zv_idx');
+
+-- A zero query has no direction either. Every row ties, so any rows answer
+-- it, each at a NaN distance.
+SELECT count(*) AS rows, bool_and(d = 'NaN') AS all_nan
+FROM (SELECT v <=> '[0,0,0,0,0,0,0,0]' AS d FROM zv
+      ORDER BY v <=> '[0,0,0,0,0,0,0,0]' LIMIT 5) t;
+
+-- A query of any magnitude has a direction and finds its neighbors.
+SELECT id, v <=> '[13.05e-30,17.02e-30,0,0,0,0,0,0]' < 1e-4 AS near
+FROM zv ORDER BY v <=> '[13.05e-30,17.02e-30,0,0,0,0,0,0]' LIMIT 1;
 
 VACUUM zv;
 -- squawk-ignore require-concurrent-reindex

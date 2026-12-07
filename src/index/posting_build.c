@@ -66,20 +66,8 @@
 static void
 normalize_vec(float *out, const float *in, Dimension dim)
 {
-	float norm = 0.0f;
-	for (Dimension d = 0; d < dim; d++)
-		norm += in[d] * in[d];
-
-	if (norm > 0.0f)
-	{
-		float inv = 1.0f / sqrtf(norm);
-		for (Dimension d = 0; d < dim; d++)
-			out[d] = in[d] * inv;
-	}
-	else
-	{
+	if (!vs_l2_normalize_to(in, out, dim))
 		memcpy(out, in, dim * sizeof(float));
-	}
 }
 
 PrismBuildWorkerBufs
@@ -373,11 +361,9 @@ prism_build_route_emit(
 {
 	Dimension dim = ctx->dim;
 
-	/* No defined distance under cosine: encode as unreachable below.
-	 * Squared norm -- zero iff the norm is zero -- skips the sqrt on
-	 * this per-tuple build path. */
+	/* No defined distance under cosine: encode as unreachable below. */
 	bool degenerate = ctx->qs->index->metric == DISTANCE_COSINE &&
-					  vs_l2_norm_squared(vec, dim) == 0.0f;
+					  vs_vector_is_zero(vec, dim);
 
 	/*
 	 * Route page-backed, exactly as the query/insert do: descend the centroid

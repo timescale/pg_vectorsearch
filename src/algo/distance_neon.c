@@ -27,6 +27,7 @@
 
 #include "algo/distance.h"
 #include "algo/simd_utils.h"
+#include "algo/vecops.h"
 #include "core/platform.h"
 
 #define VS_NEON_UNROLL 16
@@ -401,13 +402,21 @@ neon_cosine_sums(
 }
 
 static inline Distance
-neon_cosine_distance(float dot, float sqrt_norm_a, float norm_b)
+neon_cosine_distance(
+		const float *a,
+		const float *b,
+		Dimension	 dim,
+		float		 dot,
+		float		 norm_a,
+		float		 norm_b)
 {
-	float denom = sqrt_norm_a * sqrtf(norm_b);
-	if (denom < 1e-8f)
-		return 1.0f;
+	if (vs_unlikely(
+				!vs_norm_squared_is_usable(norm_a) ||
+				!vs_norm_squared_is_usable(norm_b)))
+		return vs_distance_cosine_wide(a, b, dim);
 
-	return 1.0f - (dot / denom);
+	return vs_cosine_distance_from_similarity(
+			dot / (sqrtf(norm_a) * sqrtf(norm_b)));
 }
 
 /*
@@ -454,7 +463,7 @@ vs_distance_cosine_neon(Vec32Ref a, Vec32Ref b)
 	float norm_b;
 	neon_cosine_sums(a.data, b.data, a.dim, &dot, &norm_a, &norm_b);
 
-	return neon_cosine_distance(dot, sqrtf(norm_a), norm_b);
+	return neon_cosine_distance(a.data, b.data, a.dim, dot, norm_a, norm_b);
 }
 
 /*
@@ -555,18 +564,19 @@ vs_distance_batch_cosine_neon(
 				distances == NULL))
 		return -1;
 
-	const float *q			 = query.data;
-	const float	 sqrt_norm_q = sqrtf(neon_norm_sq(q, dim));
+	const float *q		= query.data;
+	const float	 norm_q = neon_norm_sq(q, dim);
 
 	for (uint32_t v = 0; v < count; v++)
 	{
 		if (v + VS_PREFETCH_DISTANCE < count)
 			vs_prefetch_read(vectors + (v + VS_PREFETCH_DISTANCE) * dim);
 
-		float dot;
-		float norm_v;
-		neon_dot_and_norm(q, vectors + (size_t)v * dim, dim, &dot, &norm_v);
-		distances[v] = neon_cosine_distance(dot, sqrt_norm_q, norm_v);
+		const float *vec = vectors + (size_t)v * dim;
+		float		 dot;
+		float		 norm_v;
+		neon_dot_and_norm(q, vec, dim, &dot, &norm_v);
+		distances[v] = neon_cosine_distance(q, vec, dim, dot, norm_q, norm_v);
 	}
 
 	return 0;

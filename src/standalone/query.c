@@ -259,10 +259,8 @@ exec_fallback(
 	const float *qvec = query;
 	if (idx->base.metric == DISTANCE_COSINE)
 	{
-		memcpy(ctx->query_buf, query, dim * sizeof(float));
-		float norm = vs_l2_norm(ctx->query_buf, dim);
-		if (norm > 0.0f)
-			vec32_scale(ctx->query_buf, 1.0f / norm, ctx->query_buf, dim);
+		if (!vs_l2_normalize_to(query, ctx->query_buf, dim))
+			memcpy(ctx->query_buf, query, dim * sizeof(float));
 		qvec = ctx->query_buf;
 	}
 

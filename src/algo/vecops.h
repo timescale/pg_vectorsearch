@@ -11,6 +11,9 @@
 #ifndef VS_VECOPS_H
 #define VS_VECOPS_H
 
+#include <float.h>
+#include <stdbool.h>
+
 #include "core/types.h"
 
 /*
@@ -63,16 +66,35 @@ void vec32_add(const float *a, const float *b, float *out, Dimension dim);
 void vec32_scale(const float *v, float scalar, float *out, Dimension dim);
 
 /*
+ * True when a float sum of squares is accurate enough to divide by. One
+ * that overflowed is not, and neither is a small one, as its terms lose
+ * precision well before the sum itself underflows.
+ */
+static inline bool
+vs_norm_squared_is_usable(float norm_sq)
+{
+	return norm_sq >= 1e-30f && norm_sq <= FLT_MAX;
+}
+
+/*
+ * Write the unit vector along v to out, which may alias v. Works for any
+ * magnitude of v. Returns false and leaves out untouched when v is all
+ * zeros.
+ */
+bool vs_l2_normalize_to(const float *v, float *out, Dimension dim);
+
+/*
  * Normalize a raw float vector to unit L2 length, in place. No-op for a
  * zero vector. (vec32_normalize in vec32.h is the Vec32 form.)
  */
 static inline void
 vs_l2_normalize(float *v, Dimension dim)
 {
-	float norm = vs_l2_norm(v, dim);
-	if (norm > 0.0f)
-		vec32_scale(v, 1.0f / norm, v, dim);
+	(void)vs_l2_normalize_to(v, v, dim);
 }
+
+/* True when every component of v is zero, so v has no direction. */
+bool vs_vector_is_zero(const float *v, Dimension dim);
 
 /*
  * Vector mean: out[d] = mean of vectors[i][d] for all i

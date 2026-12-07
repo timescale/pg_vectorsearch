@@ -148,15 +148,20 @@ vs_distance_ip_compiler(Vec32Ref a, Vec32Ref b)
 	return -vs_dot_product(a.data, b.data, a.dim);
 }
 
-/* Static helper with target_clones - returns similarity (not distance) */
-VS_TARGET_CLONES static double
-compiler_cosine_similarity(int dim, const float *pa, const float *pb)
+/* Sums a cosine distance is made of, in a loop the compiler vectorizes. */
+VS_TARGET_CLONES static void
+compiler_cosine_sums(
+		int			 dim,
+		const float *pa,
+		const float *pb,
+		float		*out_dot,
+		float		*out_norm_a,
+		float		*out_norm_b)
 {
 	float dot	 = 0.0f;
 	float norm_a = 0.0f;
 	float norm_b = 0.0f;
 
-	/* Auto-vectorized - match pgvector style exactly */
 	for (int i = 0; i < dim; i++)
 	{
 		dot += pa[i] * pb[i];
@@ -164,8 +169,48 @@ compiler_cosine_similarity(int dim, const float *pa, const float *pb)
 		norm_b += pb[i] * pb[i];
 	}
 
-	/* Use sqrt(a * b) over sqrt(a) * sqrt(b), with double precision */
-	return (double)dot / sqrt((double)norm_a * (double)norm_b);
+	*out_dot	= dot;
+	*out_norm_a = norm_a;
+	*out_norm_b = norm_b;
+}
+
+Distance
+vs_distance_cosine_wide(const float *a, const float *b, Dimension dim)
+{
+	double dot	  = 0.0;
+	double norm_a = 0.0;
+	double norm_b = 0.0;
+
+	for (Dimension i = 0; i < dim; i++)
+	{
+		dot += (double)a[i] * (double)b[i];
+		norm_a += (double)a[i] * (double)a[i];
+		norm_b += (double)b[i] * (double)b[i];
+	}
+
+	/* A double sum of float squares is zero only for an all-zero vector */
+	if (norm_a == 0.0 || norm_b == 0.0)
+		return NAN;
+
+	return vs_cosine_distance_from_similarity_wide(
+			dot / (sqrt(norm_a) * sqrt(norm_b)));
+}
+
+static inline Distance
+compiler_cosine_distance(const float *a, const float *b, Dimension dim)
+{
+	float dot;
+	float norm_a;
+	float norm_b;
+	compiler_cosine_sums((int)dim, a, b, &dot, &norm_a, &norm_b);
+
+	if (vs_unlikely(
+				!vs_norm_squared_is_usable(norm_a) ||
+				!vs_norm_squared_is_usable(norm_b)))
+		return vs_distance_cosine_wide(a, b, dim);
+
+	return vs_cosine_distance_from_similarity_wide(
+			(double)dot / sqrt((double)norm_a * (double)norm_b));
 }
 
 Distance
@@ -176,15 +221,7 @@ vs_distance_cosine_compiler(Vec32Ref a, Vec32Ref b)
 				b.data == NULL))
 		return -1.0f;
 
-	float similarity = compiler_cosine_similarity(a.dim, a.data, b.data);
-
-	/* Handle edge cases */
-	if (isnan(similarity) || similarity < -1.0f)
-		return 1.0f; /* Maximum distance for zero/invalid vectors */
-	if (similarity > 1.0f)
-		similarity = 1.0f;
-
-	return 1.0f - similarity;
+	return compiler_cosine_distance(a.data, b.data, a.dim);
 }
 
 /*
@@ -256,18 +293,7 @@ vs_distance_batch_cosine_compiler(
 	const float *q = query.data;
 
 	for (uint32_t i = 0; i < count; i++)
-	{
-		float similarity =
-				compiler_cosine_similarity(dim, q, vectors + i * dim);
-
-		/* Handle edge cases */
-		if (isnan(similarity) || similarity < -1.0f)
-			distances[i] = 1.0f;
-		else if (similarity > 1.0f)
-			distances[i] = 0.0f;
-		else
-			distances[i] = 1.0f - similarity;
-	}
+		distances[i] = compiler_cosine_distance(q, vectors + i * dim, dim);
 
 	return 0;
 }

@@ -84,6 +84,9 @@ typedef struct PrismQueryState
 	uint32_t		max_k;
 	uint32_t		max_nprobe;
 
+	/* The query has no direction under cosine, so every distance is NaN. */
+	bool query_undefined;
+
 	/* Pre-allocated query buffers */
 	float	*query_buf;
 	float	*pt_query;

@@ -902,6 +902,151 @@ TEST(spilled_probe_buffer_grows_geometrically)
 }
 
 /*
+ * A zero query has no direction under cosine. Every row ties, so the search
+ * returns k distinct stored rows and reports each distance as NaN.
+ */
+static void
+check_zero_cosine_query(VsTestResult *result, int fastscan)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_COSINE,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.fastscan	   = fastscan,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+	if (fastscan)
+		prism_posting_scan_enable_fastscan(&qs.pscan, fastscan);
+
+	float *query = vs_alloc0(dim * sizeof(float));
+
+	prism_query_execute(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			NULL);
+	ASSERT_EQ(k, qs.nresults, "k rows come back");
+
+	for (uint32_t i = 0; i < qs.nresults; i++)
+	{
+		uint64_t id = qs.candidates[qs.result_order[i]].id;
+
+		ASSERT_TRUE(
+				prism_posting_decode_vector_id(id) < nvecs,
+				"each row is a stored one");
+		ASSERT_TRUE(isnan(qs.result_dists[i]), "with a NaN distance");
+		for (uint32_t j = 0; j < i; j++)
+			ASSERT_TRUE(
+					id != qs.candidates[qs.result_order[j]].id,
+					"and is returned once");
+	}
+
+	/* The next query is an ordinary one again. */
+	prism_query_execute(
+			&qs,
+			vecs,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			NULL);
+	ASSERT_EQ(k, qs.nresults, "k rows come back");
+	ASSERT_TRUE(isfinite(qs.result_dists[0]), "with real distances");
+
+	vs_free(query);
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+TEST(zero_cosine_query_aos)
+{
+	check_zero_cosine_query(result, 0);
+}
+
+TEST(zero_cosine_query_fastscan)
+{
+	check_zero_cosine_query(result, 16);
+}
+
+/*
+ * A cosine query finds the same rows at any magnitude, also in an index
+ * that is not paged.
+ */
+TEST(scaled_cosine_query_flat)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_COSINE,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_FLAT,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryCtx *qctx		= prism_query_ctx_create(idx, k, nlist);
+	const float	   scales[] = {1e25f, 1e-25f};
+	float		  *query	= vs_alloc(dim * sizeof(float));
+
+	for (uint32_t vid = 0; vid < nvecs; vid += 97)
+	{
+		const float *stored = vecs + (size_t)vid * dim;
+		uint32_t	 expected[5];
+		uint32_t	 nexpected = prism_query_exec(
+				qctx,
+				stored,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				expected);
+		ASSERT_EQ(k, nexpected, "k rows come back");
+
+		for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++)
+		{
+			uint32_t result_ids[5];
+
+			for (uint32_t d = 0; d < dim; d++)
+				query[d] = stored[d] * scales[s];
+
+			uint32_t count = prism_query_exec(
+					qctx,
+					query,
+					k,
+					nlist,
+					VS_DISTANCE_MODE_ASYMMETRIC,
+					true,
+					result_ids);
+			ASSERT_EQ(nexpected, count, "as many rows at any scale");
+			for (uint32_t i = 0; i < count; i++)
+				ASSERT_EQ(expected[i], result_ids[i], "and the same rows");
+		}
+	}
+
+	vs_free(query);
+	prism_query_ctx_destroy(qctx);
+	prism_index_destroy(idx);
+}
+
+/*
  * The spilled-reference buffer has a byte budget. A routed cluster past it
  * keeps no reference and is gathered again when scanned, which must give
  * the same candidates as a buffer that holds every reference.

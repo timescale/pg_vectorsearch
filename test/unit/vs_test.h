@@ -490,7 +490,7 @@ vs_test_rand(uint32_t *state)
 		double _diff = (double)(expected) - (double)(actual);  \
 		if (_diff < 0)                                         \
 			_diff = -_diff;                                    \
-		if (_diff > (epsilon))                                 \
+		if (!(_diff <= (epsilon)))                             \
 		{                                                      \
 			char buf[256];                                     \
 			snprintf(                                          \

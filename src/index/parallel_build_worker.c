@@ -95,11 +95,8 @@ prism_sample_cb(void *state, ItemPointerData tid, const float *vec)
 	 * into the sample slot, normalizing and copying in one pass. */
 	if (sc->metric == DISTANCE_COSINE)
 	{
-		float norm_sq = vs_l2_norm_squared(vec, dim);
-
-		if (norm_sq == 0.0f)
+		if (!vs_l2_normalize_to(vec, dest, dim))
 			return;
-		vec32_scale(vec, 1.0f / sqrtf(norm_sq), dest, dim);
 	}
 	else
 		memcpy(dest, vec, dim * sizeof(float));

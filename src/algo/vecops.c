@@ -196,6 +196,45 @@ vs_l2_norm(const float *v, Dimension dim)
 	return sqrtf(vs_l2_norm_squared(v, dim));
 }
 
+bool
+vs_l2_normalize_to(const float *v, float *out, Dimension dim)
+{
+	float norm_sq = vs_l2_norm_squared(v, dim);
+
+	if (vs_norm_squared_is_usable(norm_sq))
+	{
+		vec32_scale(v, 1.0f / sqrtf(norm_sq), out, dim);
+		return true;
+	}
+
+	double wide_norm_sq = 0.0;
+	for (Dimension i = 0; i < dim; i++)
+		wide_norm_sq += (double)v[i] * (double)v[i];
+
+	if (wide_norm_sq == 0.0)
+		return false;
+
+	double inv_norm = 1.0 / sqrt(wide_norm_sq);
+	for (Dimension i = 0; i < dim; i++)
+		out[i] = (float)((double)v[i] * inv_norm);
+
+	return true;
+}
+
+bool
+vs_vector_is_zero(const float *v, Dimension dim)
+{
+	/* The float norm settles all but a zero or underflowing vector */
+	if (vs_l2_norm_squared(v, dim) > 0.0f)
+		return false;
+
+	for (Dimension i = 0; i < dim; i++)
+		if (v[i] != 0.0f)
+			return false;
+
+	return true;
+}
+
 float
 vec32_sum(const float *v, Dimension dim)
 {
