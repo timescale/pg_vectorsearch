@@ -84,7 +84,8 @@ typedef struct PrismQueryState
 	uint32_t		max_k;
 	uint32_t		max_nprobe;
 
-	/* The query has no direction under cosine, so every distance is NaN. */
+	/* The query is NULL or has no direction under cosine, so every distance
+	 * is NaN. */
 	bool query_undefined;
 
 	/* Pre-allocated query buffers */
@@ -148,6 +149,10 @@ void prism_query_state_cleanup(PrismQueryState *qs);
  *
  * Normalizes the query (cosine), runs beam search over centroids,
  * scans posting lists, and collects approximate candidates.
+ *
+ * The query may be NULL when the caller has none, such as a NULL ORDER BY
+ * argument. No row has a distance to it, and none to a zero vector under
+ * cosine. Any rows answer such a query, each at a NaN distance.
  *
  * keep_ties returns the whole run of rows sharing the k-th exact
  * distance rather than cutting it at k, for a caller that breaks ties

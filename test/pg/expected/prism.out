@@ -1836,6 +1836,185 @@ SELECT count(*) AS same_rows FROM ref16_before
 RESET enable_seqscan;
 DROP TABLE ref16_before;
 DROP TABLE ref16_conv;
+-- A NULL query vector has no distance to any row, so any rows answer the
+-- query and their distances are NULL. A generic plan keeps the argument a
+-- parameter, so the plan shows the index scan. The unit vector the scan
+-- searches with for NULL, and a zero vector, are ordinary queries when the
+-- user supplies them. Their distances are real, except that a zero vector
+-- has no cosine distance, which is NaN.
+CREATE TABLE nullq (id serial, v vec32(8));
+INSERT INTO nullq (v)
+    SELECT (SELECT array_agg(sin(i * 0.1 + j * 0.7)::real)
+            FROM generate_series(0, 7) j)::vec32
+    FROM generate_series(1, 500) i;
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+-- Probing every list and reranking every row makes the real distances exact.
+SET prism.nprobe = 64;
+SET prism.rerank_pool = 500;
+\pset null NULL
+PREPARE nullq_l2(vec32) AS
+    SELECT id BETWEEN 1 AND 500 AS stored_row,
+           round((v <-> $1)::numeric, 4) AS distance
+    FROM nullq ORDER BY v <-> $1 LIMIT 3;
+PREPARE nullq_ip(vec32) AS
+    SELECT id BETWEEN 1 AND 500 AS stored_row,
+           round((v <#> $1)::numeric, 4) AS distance
+    FROM nullq ORDER BY v <#> $1 LIMIT 3;
+PREPARE nullq_cos(vec32) AS
+    SELECT id BETWEEN 1 AND 500 AS stored_row,
+           round((v <=> $1)::numeric, 4) AS distance
+    FROM nullq ORDER BY v <=> $1 LIMIT 3;
+CREATE INDEX nullq_idx ON nullq USING prism (v);
+SELECT DISTINCT format FROM prism_posting_pages('nullq_idx');
+  format  
+----------
+ fastscan
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE nullq_l2(NULL);
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Index Scan using nullq_idx on nullq
+         Order By: (v <-> $1)
+(3 rows)
+
+EXECUTE nullq_l2(NULL);
+ stored_row | distance 
+------------+----------
+ t          |     NULL
+ t          |     NULL
+ t          |     NULL
+(3 rows)
+
+EXECUTE nullq_l2('[1,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |   1.6555
+ t          |   1.6555
+ t          |   1.6556
+(3 rows)
+
+EXECUTE nullq_l2('[0,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |   1.8735
+ t          |   1.8735
+ t          |   1.8735
+(3 rows)
+
+-- A rescan switches between NULL and a real vector, which still finds
+-- itself.
+SELECT q.k, count(*) AS rows, count(s.distance) AS real_distances,
+       bool_or(s.id = 42) AS found_itself
+FROM (VALUES (1, NULL), (2, (SELECT v FROM nullq WHERE id = 42)), (3, NULL))
+         q(k, v),
+     LATERAL (SELECT id, t.v <-> q.v AS distance FROM nullq t
+              ORDER BY t.v <-> q.v LIMIT 3) s
+GROUP BY q.k ORDER BY q.k;
+ k | rows | real_distances | found_itself 
+---+------+----------------+--------------
+ 1 |    3 |              0 | f
+ 2 |    3 |              3 | t
+ 3 |    3 |              0 | f
+(3 rows)
+
+DROP INDEX nullq_idx;
+CREATE INDEX nullq_idx ON nullq USING prism (v vec32_ip_ops)
+    WITH (fastscan = off);
+SELECT DISTINCT format FROM prism_posting_pages('nullq_idx');
+ format 
+--------
+ aos
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE nullq_ip(NULL);
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Index Scan using nullq_idx on nullq
+         Order By: (v <#> $1)
+(3 rows)
+
+EXECUTE nullq_ip(NULL);
+ stored_row | distance 
+------------+----------
+ t          |     NULL
+ t          |     NULL
+ t          |     NULL
+(3 rows)
+
+EXECUTE nullq_ip('[1,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |  -1.0000
+ t          |  -0.9999
+ t          |  -0.9998
+(3 rows)
+
+EXECUTE nullq_ip('[0,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |   0.0000
+ t          |   0.0000
+ t          |   0.0000
+(3 rows)
+
+DROP INDEX nullq_idx;
+CREATE INDEX nullq_idx ON nullq USING prism (v vec32_cosine_ops);
+EXPLAIN (COSTS OFF) EXECUTE nullq_cos(NULL);
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Index Scan using nullq_idx on nullq
+         Order By: (v <=> $1)
+(3 rows)
+
+EXECUTE nullq_cos(NULL);
+ stored_row | distance 
+------------+----------
+ t          |     NULL
+ t          |     NULL
+ t          |     NULL
+(3 rows)
+
+EXECUTE nullq_cos('[1,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |   0.4905
+ t          |   0.4905
+ t          |   0.4905
+(3 rows)
+
+EXECUTE nullq_cos('[0,0,0,0,0,0,0,0]');
+ stored_row | distance 
+------------+----------
+ t          |      NaN
+ t          |      NaN
+ t          |      NaN
+(3 rows)
+
+-- A subquery that matches no row is NULL too.
+SELECT id BETWEEN 1 AND 500 AS stored_row,
+       v <=> (SELECT v FROM nullq WHERE id = -1) AS distance
+FROM nullq ORDER BY v <=> (SELECT v FROM nullq WHERE id = -1) LIMIT 3;
+ stored_row | distance 
+------------+----------
+ t          |     NULL
+ t          |     NULL
+ t          |     NULL
+(3 rows)
+
+\pset null ''
+DEALLOCATE nullq_l2;
+DEALLOCATE nullq_ip;
+DEALLOCATE nullq_cos;
+RESET prism.nprobe;
+RESET prism.rerank_pool;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+DROP TABLE nullq;
 DROP FUNCTION rabitq_params_cache();
 DROP FUNCTION rabitq_cache_clear();
 DROP FUNCTION append_centroid_page(regclass);

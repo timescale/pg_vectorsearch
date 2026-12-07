@@ -156,25 +156,38 @@ prism_query_state_cleanup(PrismQueryState *qs)
  * Per-query execution
  * ---------------------------------------------------------------- */
 
+/* The vector a query is searched with, once prepare_query has run. */
+static const float *
+prepared_query(const PrismQueryState *qs, const float *query)
+{
+	if (qs->index->metric == DISTANCE_COSINE || qs->query_undefined)
+		return qs->query_buf;
+
+	return query;
+}
+
+/*
+ * Normalize a cosine query into the query buffer. A NULL query, or one
+ * without direction under cosine, has no distance to any row, so any rows
+ * answer it. Search with a unit vector to find some.
+ */
 static const float *
 prepare_query(PrismQueryState *qs, const float *query)
 {
-	qs->query_undefined = false;
-	if (qs->index->metric != DISTANCE_COSINE)
-		return query;
+	Dimension dim	 = qs->index->dim;
+	bool	  cosine = qs->index->metric == DISTANCE_COSINE;
 
-	Dimension dim = qs->index->dim;
-	if (!vs_l2_normalize_to(query, qs->query_buf, dim))
+	qs->query_undefined = query == NULL ||
+						  (cosine &&
+						   !vs_l2_normalize_to(query, qs->query_buf, dim));
+
+	if (qs->query_undefined)
 	{
-		/*
-		 * No row has a distance to a query without direction, so any rows
-		 * answer it. Search with a unit vector to find some.
-		 */
 		memset(qs->query_buf, 0, dim * sizeof(float));
-		qs->query_buf[0]	= 1.0f;
-		qs->query_undefined = true;
+		qs->query_buf[0] = 1.0f;
 	}
-	return qs->query_buf;
+
+	return prepared_query(qs, query);
 }
 
 static uint32_t
@@ -708,13 +721,7 @@ prism_query_execute(
 	uint32_t				 ncentroids =
 			prism_query_route(qs, query, n_route, mode, &beam_stats);
 
-	/* prism_query_route already normalized the query into qs->query_buf (for
-	 * cosine) via prepare_query; reuse it for the rerank below instead of
-	 * re-normalizing (a redundant O(dim) memcpy+norm+scale per query). For
-	 * non-cosine metrics prepare_query is a no-op and returns the raw query.
-	 */
-	const float *qvec = (qs->index->metric == DISTANCE_COSINE) ? qs->query_buf
-															   : query;
+	const float *qvec = prepared_query(qs, query);
 
 	uint64_t t1 = prism_query_now_ns();
 

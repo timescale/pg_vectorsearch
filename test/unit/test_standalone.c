@@ -902,88 +902,6 @@ TEST(spilled_probe_buffer_grows_geometrically)
 }
 
 /*
- * A zero query has no direction under cosine. Every row ties, so the search
- * returns k distinct stored rows and reports each distance as NaN.
- */
-static void
-check_zero_cosine_query(VsTestResult *result, int fastscan)
-{
-	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
-	float	*vecs = make_vectors(nvecs, dim, 42);
-
-	PrismIndexConfig config = {
-			.nlist		   = nlist,
-			.metric		   = DISTANCE_COSINE,
-			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
-			.encode_rabitq = true,
-			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
-			.fastscan	   = fastscan,
-	};
-	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
-	ASSERT_NOT_NULL(idx, "build should succeed");
-
-	PrismQueryState qs;
-	prism_query_state_init(&qs, &idx->base, k, nlist);
-	if (fastscan)
-		prism_posting_scan_enable_fastscan(&qs.pscan, fastscan);
-
-	float *query = vs_alloc0(dim * sizeof(float));
-
-	prism_query_execute(
-			&qs,
-			query,
-			k,
-			nlist,
-			VS_DISTANCE_MODE_ASYMMETRIC,
-			true,
-			false,
-			NULL);
-	ASSERT_EQ(k, qs.nresults, "k rows come back");
-
-	for (uint32_t i = 0; i < qs.nresults; i++)
-	{
-		uint64_t id = qs.candidates[qs.result_order[i]].id;
-
-		ASSERT_TRUE(
-				prism_posting_decode_vector_id(id) < nvecs,
-				"each row is a stored one");
-		ASSERT_TRUE(isnan(qs.result_dists[i]), "with a NaN distance");
-		for (uint32_t j = 0; j < i; j++)
-			ASSERT_TRUE(
-					id != qs.candidates[qs.result_order[j]].id,
-					"and is returned once");
-	}
-
-	/* The next query is an ordinary one again. */
-	prism_query_execute(
-			&qs,
-			vecs,
-			k,
-			nlist,
-			VS_DISTANCE_MODE_ASYMMETRIC,
-			true,
-			false,
-			NULL);
-	ASSERT_EQ(k, qs.nresults, "k rows come back");
-	ASSERT_TRUE(isfinite(qs.result_dists[0]), "with real distances");
-
-	vs_free(query);
-	prism_query_state_cleanup(&qs);
-	prism_index_destroy(idx);
-	vs_free(vecs);
-}
-
-TEST(zero_cosine_query_aos)
-{
-	check_zero_cosine_query(result, 0);
-}
-
-TEST(zero_cosine_query_fastscan)
-{
-	check_zero_cosine_query(result, 16);
-}
-
-/*
  * A cosine query finds the same rows at any magnitude, also in an index
  * that is not paged.
  */
@@ -1044,6 +962,115 @@ TEST(scaled_cosine_query_flat)
 	vs_free(query);
 	prism_query_ctx_destroy(qctx);
 	prism_index_destroy(idx);
+}
+
+/*
+ * A NULL query has no distance to any row, and neither has a zero query
+ * under cosine. Under every metric and on both entry page formats, k
+ * distinct stored rows come back for them, each at a NaN distance.
+ */
+static void
+check_null_and_zero_query(
+		VsTestResult *result, DistanceMetric metric, int fastscan)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = metric,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.fastscan	   = fastscan,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	FormatTally formats = tally_entry_formats(idx);
+	if (fastscan)
+		ASSERT_EQ(0u, formats.aos, "the lists are fastscan");
+	else
+		ASSERT_EQ(0u, formats.fastscan, "the lists are AoS");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+	if (fastscan)
+		prism_posting_scan_enable_fastscan(&qs.pscan, fastscan);
+
+	float		*zero_query = vs_alloc0(dim * sizeof(float));
+	const float *queries[]	= {NULL, zero_query, vecs};
+
+	for (uint32_t q = 0; q < 3; q++)
+	{
+		prism_query_execute(
+				&qs,
+				queries[q],
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				NULL);
+		ASSERT_EQ(k, qs.nresults, "k rows come back");
+
+		bool undefined = queries[q] == NULL || (queries[q] == zero_query &&
+												metric == DISTANCE_COSINE);
+
+		for (uint32_t i = 0; i < qs.nresults; i++)
+		{
+			uint64_t id = qs.candidates[qs.result_order[i]].id;
+
+			ASSERT_TRUE(
+					prism_posting_decode_vector_id(id) < nvecs,
+					"each row is a stored one");
+			if (undefined)
+				ASSERT_TRUE(isnan(qs.result_dists[i]), "with no distance");
+			else
+				ASSERT_TRUE(
+						isfinite(qs.result_dists[i]),
+						"with a finite distance");
+			for (uint32_t j = 0; j < i; j++)
+				ASSERT_TRUE(
+						id != qs.candidates[qs.result_order[j]].id,
+						"and is returned once");
+		}
+	}
+
+	vs_free(zero_query);
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+TEST(null_and_zero_query_l2_aos)
+{
+	check_null_and_zero_query(result, DISTANCE_L2, 0);
+}
+
+TEST(null_and_zero_query_l2_fastscan)
+{
+	check_null_and_zero_query(result, DISTANCE_L2, 16);
+}
+
+TEST(null_and_zero_query_inner_product_aos)
+{
+	check_null_and_zero_query(result, DISTANCE_INNER_PRODUCT, 0);
+}
+
+TEST(null_and_zero_query_inner_product_fastscan)
+{
+	check_null_and_zero_query(result, DISTANCE_INNER_PRODUCT, 16);
+}
+
+TEST(null_and_zero_query_cosine_aos)
+{
+	check_null_and_zero_query(result, DISTANCE_COSINE, 0);
+}
+
+TEST(null_and_zero_query_cosine_fastscan)
+{
+	check_null_and_zero_query(result, DISTANCE_COSINE, 16);
 }
 
 /*
