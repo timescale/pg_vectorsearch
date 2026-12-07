@@ -205,6 +205,9 @@ typedef struct PrismScanState
 	 * type -- an access, not the vector itself.
 	 */
 	Vec32Access query_vector_access;
+
+	/* The ORDER BY argument is NULL, so every distance is too. */
+	bool null_query;
 } PrismScanState;
 
 const PrismScanStats *
@@ -536,8 +539,14 @@ execute_search(IndexScanDesc scan)
 	 * converts it -- into the scan-lifetime buffer, so a rescan does not leak
 	 * one per execution. vec32_read rejects a dimension mismatch.
 	 */
-	Datum	 query_datum = scan->orderByData[0].sk_argument;
-	Vec32Ref qref		 = vec32_read(&ss->query_vector_access, query_datum);
+	const ScanKeyData *orderby = &scan->orderByData[0];
+	Vec32Ref		   qref;
+
+	ss->null_query = (orderby->sk_flags & SK_ISNULL) != 0;
+	if (ss->null_query)
+		qref = (Vec32Ref){.data = NULL, .dim = ss->index_base.dim};
+	else
+		qref = vec32_read(&ss->query_vector_access, orderby->sk_argument);
 
 	if (qref.dim != ss->index_base.dim)
 		ereport(ERROR,
@@ -659,7 +668,7 @@ prism_gettuple(IndexScanDesc scan, ScanDirection direction)
 	scan->xs_recheck		 = false;
 	scan->xs_recheckorderby	 = false;
 	scan->xs_orderbyvals[0]	 = Float8GetDatum((double)entry->distance);
-	scan->xs_orderbynulls[0] = false;
+	scan->xs_orderbynulls[0] = ss->null_query;
 
 	ss->curr++;
 	return true;
