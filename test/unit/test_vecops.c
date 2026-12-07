@@ -292,6 +292,43 @@ TEST(l2_distance_squared_known)
  * Auto-init via lazy initialization
  */
 
+TEST(normalize_to_any_magnitude)
+{
+	const float scales[] = {1.0f, 1e-10f, 1e-25f, 1e-43f, 1e25f};
+
+	for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++)
+	{
+		float v[]	 = {3.0f * scales[s], 0.0f, -4.0f * scales[s]};
+		float out[3] = {9.0f, 9.0f, 9.0f};
+
+		ASSERT_TRUE(vs_l2_normalize_to(v, out, 3), "has a direction");
+		ASSERT_FLOAT_EQ(0.6f, out[0], 0.01f, "x");
+		ASSERT_FLOAT_EQ(0.0f, out[1], 1e-6f, "y");
+		ASSERT_FLOAT_EQ(-0.8f, out[2], 0.01f, "z");
+		ASSERT_FLOAT_EQ(1.0f, vs_l2_norm(out, 3), 1e-6f, "unit length");
+	}
+}
+
+TEST(normalize_to_zero_vector)
+{
+	float v[]	 = {0.0f, -0.0f, 0.0f};
+	float out[3] = {9.0f, 9.0f, 9.0f};
+
+	ASSERT_TRUE(!vs_l2_normalize_to(v, out, 3), "zero has no direction");
+	ASSERT_FLOAT_EQ(9.0f, out[0], 0.0f, "out is untouched");
+}
+
+TEST(vector_is_zero)
+{
+	float zero[]  = {0.0f, -0.0f, 0.0f};
+	float tiny[]  = {0.0f, 1e-30f, 0.0f};
+	float plain[] = {0.0f, 0.0f, 2.0f};
+
+	ASSERT_TRUE(vs_vector_is_zero(zero, 3), "all components are zero");
+	ASSERT_TRUE(!vs_vector_is_zero(tiny, 3), "an underflowing norm is not");
+	ASSERT_TRUE(!vs_vector_is_zero(plain, 3), "nor an ordinary vector");
+}
+
 TEST(lazy_init_all_functions)
 {
 	/* Force reinit to clear state, then call each function

@@ -724,12 +724,10 @@ sample_for_build(
 		int kept = 0;
 		for (int i = 0; i < bs->nsamples; i++)
 		{
-			float *v	   = bs->samples + (size_t)i * dim;
-			float  norm_sq = vs_l2_norm_squared(v, dim);
+			float *v = bs->samples + (size_t)i * dim;
 
-			if (norm_sq == 0.0f)
+			if (!vs_l2_normalize_to(v, v, dim))
 				continue;
-			vec32_scale(v, 1.0f / sqrtf(norm_sq), v, dim);
 			/* The buffer is a dense row-major matrix consumed directly
 			 * by k-means, so a dropped row leaves a hole that must be
 			 * closed: shift each kept row down over it. Until the first

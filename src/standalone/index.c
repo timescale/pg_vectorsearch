@@ -289,9 +289,7 @@ make_array_page_storage(uint32_t est_pages, VsMemCtx memctx)
 static void
 normalize_vector(float *v, Dimension dim)
 {
-	float norm = vs_l2_norm(v, dim);
-	if (norm > 0.0f)
-		vec32_scale(v, 1.0f / norm, v, dim);
+	vs_l2_normalize(v, dim);
 }
 
 static void

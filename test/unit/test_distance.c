@@ -165,7 +165,7 @@ TEST(cosine_zero_vectors)
 	Vec32Ref b		  = {.data = b_data, .dim = 3};
 
 	Distance d = vs_distance_cosine(a, b);
-	ASSERT_FLOAT_EQ(1.0f, d, 1e-6f, "zero vector has max distance");
+	ASSERT_TRUE(isnan(d), "a zero vector has no cosine distance");
 }
 
 #if HAVE_GSL
@@ -512,6 +512,48 @@ TEST_PARAMETERIZED(cosine_simd_variant, "compiler", "avx2", "avx512", "neon")
 				dim,
 				param);
 		ASSERT_FLOAT_EQ(d_scalar, d_variant, 1e-5f, msg);
+
+		/* A zero vector has no distance, from the single or batch kernel. */
+		Distance d_batch = 0.0f;
+		memset(b_data, 0, dim * sizeof(float));
+		snprintf(
+				msg, sizeof(msg), "dim=%u: %s zero vector is NaN", dim, param);
+		ASSERT_TRUE(isnan(vs_distance_cosine(a, b)), msg);
+		ASSERT_TRUE(isnan(vs_distance_cosine(b, a)), msg);
+		ASSERT_EQ(
+				0,
+				vs_distance_batch_cosine(a, b_data, 1, dim, &d_batch),
+				"batch should succeed");
+		ASSERT_TRUE(isnan(d_batch), msg);
+		ASSERT_EQ(
+				0,
+				vs_distance_batch_cosine(b, a_data, 1, dim, &d_batch),
+				"batch should succeed");
+		ASSERT_TRUE(isnan(d_batch), msg);
+
+		/* Scaling a vector far past float range keeps its direction. */
+		const float scales[] = {1e-4f, 1e-25f, -1e-25f, 1e25f};
+		for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++)
+		{
+			Distance expected = scales[s] > 0.0f ? 0.0f : 2.0f;
+
+			for (Dimension i = 0; i < dim; i++)
+				b_data[i] = a_data[i] * scales[s];
+			snprintf(
+					msg,
+					sizeof(msg),
+					"dim=%u: %s keeps direction at scale %g",
+					dim,
+					param,
+					(double)scales[s]);
+			ASSERT_FLOAT_EQ(expected, vs_distance_cosine(a, b), 1e-5f, msg);
+			ASSERT_FLOAT_EQ(expected, vs_distance_cosine(b, a), 1e-5f, msg);
+			ASSERT_FLOAT_EQ(0.0f, vs_distance_cosine(b, b), 1e-5f, msg);
+			vs_distance_batch_cosine(a, b_data, 1, dim, &d_batch);
+			ASSERT_FLOAT_EQ(expected, d_batch, 1e-5f, msg);
+			vs_distance_batch_cosine(b, a_data, 1, dim, &d_batch);
+			ASSERT_FLOAT_EQ(expected, d_batch, 1e-5f, msg);
+		}
 	}
 
 	reinit_distance_with_simd(0xFFFFFFFF);
@@ -615,9 +657,56 @@ TEST(cosine_zero_vector)
 	Vec32Ref a		  = {.data = a_data, .dim = 3};
 	Vec32Ref b		  = {.data = b_data, .dim = 3};
 
-	/* Zero vector should return maximum distance (1.0) */
 	Distance d = vs_distance_cosine(a, b);
-	ASSERT_FLOAT_EQ(1.0f, d, 1e-6f, "zero vector should give max distance");
+	ASSERT_TRUE(isnan(d), "a zero vector has no cosine distance");
+}
+
+/* A small vector has a direction, whatever its float norm rounds to. */
+TEST(cosine_small_vector)
+{
+	const float sizes[] = {1e-4f, 1e-10f, 1e-30f, 1e-44f};
+	float		unit[]	= {1.0f, 0.0f, 0.0f};
+	Vec32Ref	u		= {.data = unit, .dim = 3};
+
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+	{
+		float	 same_data[] = {sizes[i], 0.0f, 0.0f};
+		float	 orth_data[] = {0.0f, sizes[i], 0.0f};
+		float	 back_data[] = {-sizes[i], 0.0f, 0.0f};
+		Vec32Ref same		 = {.data = same_data, .dim = 3};
+		Vec32Ref orth		 = {.data = orth_data, .dim = 3};
+		Vec32Ref back		 = {.data = back_data, .dim = 3};
+
+		ASSERT_FLOAT_EQ(0.0f, vs_distance_cosine(same, u), 1e-6f, "parallel");
+		ASSERT_FLOAT_EQ(0.0f, vs_distance_cosine(same, same), 1e-6f, "self");
+		ASSERT_FLOAT_EQ(1.0f, vs_distance_cosine(orth, u), 1e-6f, "normal");
+		ASSERT_FLOAT_EQ(1.0f, vs_distance_cosine(orth, same), 1e-6f, "both");
+		ASSERT_FLOAT_EQ(2.0f, vs_distance_cosine(back, u), 1e-6f, "opposite");
+	}
+}
+
+/* Rounding must not push a distance out of [0, 2]. */
+TEST(cosine_stays_in_range)
+{
+	float	 a_data[] = {1e-7f, 3e-6f, 7e-6f};
+	float	 b_data[] = {-1e-7f, -3e-6f, -7e-6f};
+	Vec32Ref a		  = {.data = a_data, .dim = 3};
+	Vec32Ref b		  = {.data = b_data, .dim = 3};
+	Distance d;
+
+	ASSERT_TRUE(vs_distance_cosine(a, a) >= 0.0f, "self is not negative");
+	ASSERT_TRUE(vs_distance_cosine(a, b) <= 2.0f, "opposite is at most 2");
+	vs_distance_batch_cosine(a, a_data, 1, 3, &d);
+	ASSERT_TRUE(d >= 0.0f, "batch self is not negative");
+	vs_distance_batch_cosine(a, b_data, 1, 3, &d);
+	ASSERT_TRUE(d <= 2.0f, "batch opposite is at most 2");
+
+	ASSERT_TRUE(
+			isnan(vs_cosine_distance_from_similarity(NAN)),
+			"NaN similarity stays NaN");
+	ASSERT_TRUE(
+			isnan(vs_cosine_distance_from_similarity_wide(NAN)),
+			"NaN wide similarity stays NaN");
 }
 
 TEST(cosine_both_zero_vectors)
@@ -627,7 +716,7 @@ TEST(cosine_both_zero_vectors)
 	Vec32Ref b		= {.data = data, .dim = 3};
 
 	Distance d = vs_distance_cosine(a, b);
-	ASSERT_FLOAT_EQ(1.0f, d, 1e-6f, "both zero should give max distance");
+	ASSERT_TRUE(isnan(d), "two zero vectors have no cosine distance");
 }
 
 TEST(invalid_metric_enum)
@@ -919,7 +1008,7 @@ TEST(scalar_cosine_zero_vector)
 	Vec32Ref b		= {.data = norm, .dim = 3};
 
 	Distance d = vs_distance_cosine(a, b);
-	ASSERT_FLOAT_EQ(1.0f, d, 1e-6f, "scalar cosine zero vector");
+	ASSERT_TRUE(isnan(d), "scalar cosine zero vector");
 
 	/* Restore auto-detection */
 	reinit_distance_with_simd(0xFFFFFFFF);

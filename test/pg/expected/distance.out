@@ -75,3 +75,29 @@ SELECT round(cosine_distance('[1,0]'::vec16, '[0,1]'::vec16)::numeric, 5);
  1.00000
 (1 row)
 
+-- A zero vector has no direction, so its cosine distance is NaN
+SELECT cosine_distance('[0,0]'::vec32, '[1,2]'::vec32) AS zero_left,
+       '[1,2]'::vec32 <=> '[0,0]'::vec32 AS zero_right,
+       '[0,0]'::vec32 <=> '[0,0]'::vec32 AS both_zero,
+       '[0,0]'::vec16 <=> '[1,2]'::vec16 AS half_zero;
+ zero_left | zero_right | both_zero | half_zero 
+-----------+------------+-----------+-----------
+       NaN |        NaN |       NaN |       NaN
+(1 row)
+
+-- A small vector has a direction, whatever its magnitude
+SELECT n,
+       round((a <=> a)::numeric, 5) AS self,
+       round((a <=> '[1,0]')::numeric, 5) AS parallel,
+       round((a <=> b)::numeric, 5) AS normal,
+       round((a <=> '[-1,0]')::numeric, 5) AS opposite
+FROM (SELECT n, ('[' || n || ',0]')::vec32 AS a, ('[0,' || n || ']')::vec32 AS b
+      FROM (VALUES ('1e-4'), ('1e-10'), ('1e-30'), ('1e30')) t(n)) v;
+   n   |  self   | parallel | normal  | opposite 
+-------+---------+----------+---------+----------
+ 1e-4  | 0.00000 |  0.00000 | 1.00000 |  2.00000
+ 1e-10 | 0.00000 |  0.00000 | 1.00000 |  2.00000
+ 1e-30 | 0.00000 |  0.00000 | 1.00000 |  2.00000
+ 1e30  | 0.00000 |  0.00000 | 1.00000 |  2.00000
+(4 rows)
+

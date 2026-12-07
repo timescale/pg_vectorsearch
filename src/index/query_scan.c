@@ -159,14 +159,21 @@ prism_query_state_cleanup(PrismQueryState *qs)
 static const float *
 prepare_query(PrismQueryState *qs, const float *query)
 {
+	qs->query_undefined = false;
 	if (qs->index->metric != DISTANCE_COSINE)
 		return query;
 
 	Dimension dim = qs->index->dim;
-	memcpy(qs->query_buf, query, dim * sizeof(float));
-	float norm = vs_l2_norm(qs->query_buf, dim);
-	if (norm > 0.0f)
-		vec32_scale(qs->query_buf, 1.0f / norm, qs->query_buf, dim);
+	if (!vs_l2_normalize_to(query, qs->query_buf, dim))
+	{
+		/*
+		 * No row has a distance to a query without direction, so any rows
+		 * answer it. Search with a unit vector to find some.
+		 */
+		memset(qs->query_buf, 0, dim * sizeof(float));
+		qs->query_buf[0]	= 1.0f;
+		qs->query_undefined = true;
+	}
 	return qs->query_buf;
 }
 
@@ -797,6 +804,10 @@ prism_query_execute(
 						j);
 	}
 #endif
+
+	if (qs->query_undefined)
+		for (uint32_t i = 0; i < qs->nresults; i++)
+			qs->result_dists[i] = NAN;
 
 	uint64_t t3 = prism_query_now_ns();
 

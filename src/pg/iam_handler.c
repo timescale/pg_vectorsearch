@@ -140,10 +140,9 @@ prism_insert(
 						vref.dim,
 						dim)));
 
-	/* No defined distance under cosine: encoded as unreachable below.
-	 * Squared norm -- zero iff the norm is zero, without the sqrt. */
+	/* No defined distance under cosine: encoded as unreachable below. */
 	bool degenerate = base.metric == DISTANCE_COSINE &&
-					  vs_l2_norm_squared(vref.data, dim) == 0.0f;
+					  vs_vector_is_zero(vref.data, dim);
 
 	/*
 	 * Route to a leaf the same way a query does (prism_query_route normalizes

@@ -87,15 +87,14 @@ head_live_count(VsStorage *storage, BlockNumber head)
 	return n;
 }
 
-/* True when `vec` has no defined distance under `metric` -- a zero-norm vector
+/* True when `vec` has no defined distance under `metric` -- a zero vector
  * under cosine. Such an entry can never be a result, and must stay out of the
  * clustering: its distance to every centroid is undefined, and a cluster of
  * nothing else gets a zero-norm mean that k-means leaves unnormalized. */
 static bool
 vector_is_degenerate(const float *vec, Dimension dim, DistanceMetric metric)
 {
-	/* Squared norm -- zero iff the norm is zero, without the sqrt. */
-	return metric == DISTANCE_COSINE && vs_l2_norm_squared(vec, dim) == 0.0f;
+	return metric == DISTANCE_COSINE && vs_vector_is_zero(vec, dim);
 }
 
 /* ----------------------------------------------------------------

@@ -88,10 +88,44 @@ Distance vs_distance_ip(Vec32Ref a, Vec32Ref b);
  *
  * Returns: 1.0 - (dot(a, b) / (norm(a) * norm(b)))
  *
- * Returns 1.0 for zero vectors (maximum distance). Range is [0, 2] for
- * arbitrary vectors, [0, 1] for normalized vectors.
+ * Returns NaN when either vector is all zeros, as it has no direction.
+ * Range is [0, 2] for arbitrary vectors, [0, 1] for normalized vectors.
  */
 Distance vs_distance_cosine(Vec32Ref a, Vec32Ref b);
+
+/*
+ * Cosine distance for a similarity that rounding can push past [-1, 1].
+ * A NaN similarity gives a NaN distance.
+ */
+static inline Distance
+vs_cosine_distance_from_similarity(float similarity)
+{
+	if (similarity > 1.0f)
+		similarity = 1.0f;
+	else if (similarity < -1.0f)
+		similarity = -1.0f;
+
+	return 1.0f - similarity;
+}
+
+/* The same for a similarity computed in double precision. */
+static inline Distance
+vs_cosine_distance_from_similarity_wide(double similarity)
+{
+	if (similarity > 1.0)
+		similarity = 1.0;
+	else if (similarity < -1.0)
+		similarity = -1.0;
+
+	return (Distance)(1.0 - similarity);
+}
+
+/*
+ * Cosine distance summed in double precision, for vectors whose float
+ * norms underflow or overflow. NaN when either vector is all zeros.
+ */
+Distance
+vs_distance_cosine_wide(const float *a, const float *b, Dimension dim);
 
 /*
  * Generic distance function with runtime metric selection.
