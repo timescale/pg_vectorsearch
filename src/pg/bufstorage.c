@@ -199,6 +199,30 @@ pg_release_page(VsStorage *self, BlockNumber blkno)
 }
 
 /*
+ * Whether the recent-buffers cache places blkno in shared buffers right now.
+ * Reads the buffer's tag without its lock, so the answer can be out of date
+ * either way. Good enough to decide whether an advisory prefetch is worth
+ * issuing.
+ */
+static inline bool
+bufcache_in_memory(const VsPgStorage *s, BlockNumber blkno)
+{
+	if (g_bufcache == NULL || blkno >= g_bufcache_len ||
+		!RelFileLocatorEquals(g_bufcache_locator, s->index->rd_locator))
+		return false;
+
+	Buffer buf = g_bufcache[blkno];
+
+	if (buf <= 0 || buf > NBuffers)
+		return false;
+
+	const BufferDesc *desc = GetBufferDescriptor(buf - 1);
+
+	return desc->tag.blockNum == blkno &&
+		   BufTagGetRelNumber(&desc->tag) == s->index->rd_locator.relNumber;
+}
+
+/*
  * Issue an async prefetch (posix_fadvise WILLNEED) for one index page so a
  * batch of upcoming random reads can overlap instead of stalling serially on
  * a cold cache. No-op for pages already in shared buffers. Gated on
@@ -209,7 +233,7 @@ pg_prefetch_page(VsStorage *self, BlockNumber blkno)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
-	if (effective_io_concurrency == 0)
+	if (effective_io_concurrency == 0 || bufcache_in_memory(s, blkno))
 		return;
 
 	PrefetchBuffer(s->index, MAIN_FORKNUM, blkno);
@@ -256,7 +280,9 @@ pg_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
-	if (effective_io_concurrency == 0)
+	/* A run whose first page is in shared buffers was read not long ago,
+	 * and the rest of it with it. */
+	if (effective_io_concurrency == 0 || bufcache_in_memory(s, blkno))
 		return;
 
 	if (s->prefetch_nblocks == 0)
