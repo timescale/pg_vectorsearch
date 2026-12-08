@@ -296,6 +296,12 @@ void vs_fastscan_accumulate_neon(
 		uint16_t	  *accum,
 		Dimension	   dim);
 
+void vs_fastscan_build_lut_neon(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*lut_out,
+		float		*delta_out,
+		float		*bias_out);
 void vs_fastscan_accumulate_hacc_neon(
 		const uint8_t *codes,
 		const uint8_t *lut,

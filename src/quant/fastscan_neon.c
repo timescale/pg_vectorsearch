@@ -30,6 +30,7 @@
 
 #include <arm_neon.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "quant/fastscan.h"
 
@@ -102,6 +103,88 @@ vs_fastscan_accumulate_neon(
 }
 
 #undef ACCUM_RES
+
+/* Build the 8-bit table, one subquantizer's 16 entries per step. */
+void
+vs_fastscan_build_lut_neon(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*lut_out,
+		float		*delta_out,
+		float		*bias_out)
+{
+	uint32_t nsq	   = VS_FASTSCAN_NSQ(dim);
+	uint32_t nsq_pairs = VS_FASTSCAN_NSQ_PAIRS(dim);
+
+	const float32x4_t zero = vdupq_n_f32(0.0f);
+	float			  delta;
+
+	if (dim % 4 == 0)
+	{
+		/* The step spans the widest subquantizer, the bias sums their
+		 * minimums; see vs_fastscan_lut_scale. */
+		float32x4_t neg	  = zero;
+		float		range = 0.0f;
+
+		for (Dimension d = 0; d < dim; d += 4)
+		{
+			float32x4_t v	  = vld1q_f32(transformed + d);
+			float		width = vaddvq_f32(vabsq_f32(v));
+
+			neg = vaddq_f32(neg, vminq_f32(v, zero));
+			if (width > range)
+				range = width;
+		}
+		if (range < VS_FASTSCAN_MIN_RANGE)
+			range = VS_FASTSCAN_MIN_RANGE;
+		*bias_out = vaddvq_f32(neg);
+		delta	  = range / (float)UINT8_MAX;
+	}
+	else
+		delta = vs_fastscan_lut_scale(transformed, dim, bias_out);
+
+	float inv_delta = 1.0f / delta;
+	*delta_out		= delta;
+
+	memset(lut_out, 0, nsq_pairs * 2 * 16);
+
+	for (uint32_t sq = 0; sq < nsq; sq++)
+	{
+		Dimension base = sq * 4;
+		float	  tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+		const float *q = transformed + base;
+
+		if (base + 4 > dim)
+		{
+			memcpy(tail, q, (dim - base) * sizeof(float));
+			q = tail;
+		}
+
+		float32x4_t s = vmulq_n_f32(vld1q_f32(q), inv_delta);
+		float s0 = vgetq_lane_f32(s, 0);
+		float s1 = vgetq_lane_f32(s, 1);
+		float s2 = vgetq_lane_f32(s, 2);
+		float s3 = vgetq_lane_f32(s, 3);
+
+		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
+		float f0 = 0.5f - vaddvq_f32(vminq_f32(s, zero));
+
+		const float lowf[4] = {0.0f, s0, s1, s0 + s1};
+		float32x4_t low = vld1q_f32(lowf);
+
+		uint32x4_t e0 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0), low));
+		uint32x4_t e1 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + s2), low));
+		uint32x4_t e2 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + s3), low));
+		uint32x4_t e3 =
+				vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + (s2 + s3)), low));
+
+		uint16x8_t lo16 = vcombine_u16(vqmovn_u32(e0), vqmovn_u32(e1));
+		uint16x8_t hi16 = vcombine_u16(vqmovn_u32(e2), vqmovn_u32(e3));
+
+		vst1q_u8(lut_out + sq * 16,
+				 vcombine_u8(vqmovn_u16(lo16), vqmovn_u16(hi16)));
+	}
+}
 
 /* ----------------------------------------------------------------
  * NEON high-accuracy accumulate (uint16 LUT → int32 output)

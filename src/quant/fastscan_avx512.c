@@ -371,8 +371,8 @@ vs_fastscan_build_lut_avx512(
 		float p23 = s2 + s3;
 
 		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
-		float f0 = 0.5f - (fminf(s0, 0.0f) + fminf(s1, 0.0f) +
-						   fminf(s2, 0.0f) + fminf(s3, 0.0f));
+		float f0 = 0.5f - ((fminf(s0, 0.0f) + fminf(s1, 0.0f)) +
+						   (fminf(s2, 0.0f) + fminf(s3, 0.0f)));
 		float f4  = f0 + s2;
 		float f8  = f0 + s3;
 		float f12 = f0 + p23;

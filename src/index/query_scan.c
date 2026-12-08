@@ -915,9 +915,11 @@ prism_query_execute(
 
 		uint64_t t0 = prism_query_now_ns();
 
+		/* Only the first stage prepares and rotates the query. */
 		PrismCentroidSearchStats stage_stats = {0};
-		uint32_t				 ncentroids =
-				prism_query_route(qs, query, n_route, mode, &stage_stats);
+		uint32_t				 ncentroids	 = progress.scanned == 0
+			? prism_query_route(qs, query, n_route, mode, &stage_stats)
+			: search_centroids(qs, qvec, n_route, mode, &stage_stats);
 
 		beam_stats.pages_read += stage_stats.pages_read;
 		beam_stats.rotation_ns += stage_stats.rotation_ns;

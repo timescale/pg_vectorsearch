@@ -144,8 +144,8 @@ fastscan_build_lut_scalar(
 		float p23 = s2 + s3;
 
 		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
-		float f0 = 0.5f - (fminf(s0, 0.0f) + fminf(s1, 0.0f) +
-						   fminf(s2, 0.0f) + fminf(s3, 0.0f));
+		float f0 = 0.5f - ((fminf(s0, 0.0f) + fminf(s1, 0.0f)) +
+						   (fminf(s2, 0.0f) + fminf(s3, 0.0f)));
 		float f4  = f0 + s2;
 		float f8  = f0 + s3;
 		float f12 = f0 + p23;
@@ -533,7 +533,7 @@ vs_fastscan_init_simd(void)
 	{
 		g_fastscan_accumulate_fn	  = vs_fastscan_accumulate_neon;
 		g_fastscan_accumulate_hacc_fn = vs_fastscan_accumulate_hacc_neon;
-		g_fastscan_build_lut_fn		  = fastscan_build_lut_scalar;
+		g_fastscan_build_lut_fn		  = vs_fastscan_build_lut_neon;
 		g_fastscan_build_lut_hacc_fn  = fastscan_build_lut_hacc_scalar;
 		atomic_store(&g_fastscan_initialized, true);
 		return;
