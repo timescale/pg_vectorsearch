@@ -204,6 +204,7 @@ search_centroids(
 			.dim		 = dim,
 			.metric		 = idx->metric,
 			.error_scale = idx->centroid_error_scale,
+			.lut_bits	 = idx->fastscan,
 			.scratch	 = qs->centroid_scratch,
 			/* NULL on every query path; only the build route sets it. */
 			.exact_internal = idx->exact_internal,

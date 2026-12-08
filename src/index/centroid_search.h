@@ -111,6 +111,7 @@ typedef struct PrismCentroidSearchState
 	Dimension				dim;
 	DistanceMetric			metric; /* distance metric for routing */
 	float error_scale; /* scales pruning error bound (1=default, 0=drop) */
+	int	  lut_bits;	   /* fastscan table for FASTSCAN pages: 8, else 16 */
 	/* Pre-allocated scratch. Must be non-NULL and sized for at least
 	 * this state's beam_width / nprobe. */
 	PrismCentroidScratch *scratch;

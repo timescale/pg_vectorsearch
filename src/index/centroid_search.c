@@ -402,14 +402,24 @@ score_page(
 		 * constant across the whole centroid descent, so we cache
 		 * the LUT bytes + lut_delta + lut_bias in PrismCentroidScratch
 		 * and reuse them on every subsequent FASTSCAN page. */
+		bool lut8 = state->lut_bits == 8;
+
 		if (!cs->fs_lut_valid)
 		{
-			vs_fastscan_build_lut_hacc(
-					state->qstate->transformed,
-					dim,
-					cs->fs_lut,
-					&cs->fs_lut_delta,
-					&cs->fs_lut_bias);
+			if (lut8)
+				vs_fastscan_build_lut(
+						state->qstate->transformed,
+						dim,
+						cs->fs_lut,
+						&cs->fs_lut_delta,
+						&cs->fs_lut_bias);
+			else
+				vs_fastscan_build_lut_hacc(
+						state->qstate->transformed,
+						dim,
+						cs->fs_lut,
+						&cs->fs_lut_delta,
+						&cs->fs_lut_bias);
 			cs->fs_lut_valid = true;
 		}
 		float lut_delta = cs->fs_lut_delta;
@@ -446,7 +456,14 @@ score_page(
 			const uint8_t *codes =
 					prism_centroid_fastscan_group_codes(content, g, dim);
 
-			vs_fastscan_accumulate_hacc(codes, cs->fs_lut, accum, dim);
+			if (lut8)
+			{
+				memset(accum, 0, sizeof(accum));
+				vs_fastscan_accumulate_range(
+						codes, cs->fs_lut, 0, VS_FASTSCAN_NSQ_PAIRS(dim), accum);
+			}
+			else
+				vs_fastscan_accumulate_hacc(codes, cs->fs_lut, accum, dim);
 
 			for (uint32_t v = 0; v < g_count && cand_count < cand_cap; v++)
 			{
