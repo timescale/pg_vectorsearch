@@ -38,6 +38,10 @@
 /* Accumulate one VQTBL1 result into even/odd byte accumulators.
  * a_even += res (as u16, low byte of each lane = byte[2i])
  * a_odd  += res >> 8 (as u16, low byte = byte[2i+1]) */
+#ifndef VS_FASTSCAN_PREFETCH_AHEAD
+#define VS_FASTSCAN_PREFETCH_AHEAD 512
+#endif
+
 #define ACCUM_RES(res, a_even, a_odd)                             \
 	do                                                            \
 	{                                                             \
@@ -72,6 +76,8 @@ vs_fastscan_accumulate_neon(
 
 	for (; i + 64 <= code_length; i += 64)
 	{
+		__builtin_prefetch(codes + i + VS_FASTSCAN_PREFETCH_AHEAD, 0, 3);
+
 		uint8x16_t c0 = vld1q_u8(codes + i);
 		uint8x16_t c1 = vld1q_u8(codes + i + 16);
 		uint8x16_t c2 = vld1q_u8(codes + i + 32);
