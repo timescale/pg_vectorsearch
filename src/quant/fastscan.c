@@ -152,7 +152,9 @@ fastscan_build_lut_scalar(
 
 #define Q(v)                    \
 	((uint8_t)((int)(v) < 0 ? 0 \
-							: ((int)(v) > UINT8_MAX ? UINT8_MAX : (int)(v))))
+							: ((int)(v) > VS_FASTSCAN_LUT_MAX     \
+									   ? VS_FASTSCAN_LUT_MAX       \
+									   : (int)(v))))
 		out[0]	= Q(f0);
 		out[1]	= Q(f0 + s0);
 		out[2]	= Q(f0 + s1);

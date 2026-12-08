@@ -331,9 +331,7 @@ vs_fastscan_build_lut_hacc_avx512(
 /* ----------------------------------------------------------------
  * AVX-512 LUT construction
  *
- * Vectorizes both the min/max scan and the per-sq LUT build.
- * Processes 4 subquantizers (16 floats) per iteration, producing
- * 64 uint8 LUT entries.
+ * Builds one subquantizer's 16 entries per step.
  * ---------------------------------------------------------------- */
 
 __attribute__((target("avx512f,avx512bw,avx512vl"))) void
@@ -354,7 +352,7 @@ vs_fastscan_build_lut_avx512(
 	memset(lut_out, 0, nsq_pairs * 2 * 16);
 
 	__m512 lo_v = _mm512_setzero_ps();
-	__m512 hi_v = _mm512_set1_ps((float)UINT8_MAX);
+	__m512 hi_v = _mm512_set1_ps((float)VS_FASTSCAN_LUT_MAX);
 
 	const float *q = transformed;
 	for (uint32_t sq = 0; sq < nsq; sq++)

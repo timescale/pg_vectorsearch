@@ -70,16 +70,20 @@ kernels can add even and odd bytes separately. A group's codes take
 
 Once per list, the scan builds a lookup table from the transformed query.
 Each subquantizer gets 16 entries, the partial inner product of its 4 query
-dimensions for each sign combination, quantized with one linear scale and
-bias. After the kernel sums a vector's entries, the inner product comes back
-as `accum × delta + bias`.
+dimensions for each sign combination, quantized with one linear scale. After
+the kernel sums a vector's entries, the inner product comes back as
+`accum × delta + bias`.
 
 `prism.fastscan_bits` picks the table's precision:
 
 - **16 bits** (the default): entries are split into low and high byte
   tables, laid out in 128-byte blocks of four subquantizers, and the kernel
   makes two lookups per code byte.
-- **8 bits**: one lookup per code byte, faster but coarser.
+- **8 bits**: one lookup per code byte. Each subquantizer's entries are
+  stored relative to its own smallest one, so the scale only has to span the
+  widest subquantizer, and they use 6 bits (0 to 63). That is finer than the
+  1-bit codes can use, and it lets a kernel add four entries in a byte before
+  widening. The bias is the sum of the per-subquantizer minimums.
 
 ### Kernels
 
