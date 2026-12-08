@@ -106,7 +106,7 @@ vs_fastscan_lut_scale(const float *transformed, Dimension dim, float *bias_out)
 		range = VS_FASTSCAN_MIN_RANGE;
 
 	*bias_out = bias;
-	return range / (float)UINT8_MAX;
+	return range / (float)VS_FASTSCAN_LUT_MAX;
 }
 
 static void

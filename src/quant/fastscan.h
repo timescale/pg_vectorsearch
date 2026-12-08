@@ -33,6 +33,13 @@
 /* Minimum LUT range to avoid division by near-zero */
 #define VS_FASTSCAN_MIN_RANGE 1e-10f
 
+/*
+ * Largest entry of the 8-bit table. Six bits are as accurate as the scan can
+ * use (the 1-bit codes' own error is far larger), and they let a kernel add
+ * four looked-up entries in a byte before widening.
+ */
+#define VS_FASTSCAN_LUT_MAX 63
+
 /* Dimensions per subquantizer */
 #define VS_FASTSCAN_SQ_DIM 4
 

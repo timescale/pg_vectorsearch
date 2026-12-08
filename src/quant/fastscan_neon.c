@@ -57,41 +57,60 @@ vs_fastscan_accumulate_neon(
 
 	const uint8x16_t lo_mask = vdupq_n_u8(0x0F);
 
-	/* Two banks of accumulators (a, b) to break the add-chain across
-	 * unrolled iterations. Combined at the end. code_length is always
-	 * a multiple of 32: each column (8 dims) contributes 2 sq blocks. */
-	uint16x8_t accu0a = vdupq_n_u16(0), accu0b = vdupq_n_u16(0);
-	uint16x8_t accu1a = vdupq_n_u16(0), accu1b = vdupq_n_u16(0);
-	uint16x8_t accu2a = vdupq_n_u16(0), accu2b = vdupq_n_u16(0);
-	uint16x8_t accu3a = vdupq_n_u16(0), accu3b = vdupq_n_u16(0);
+	_Static_assert(4 * VS_FASTSCAN_LUT_MAX <= UINT8_MAX,
+				   "four table entries must fit a byte");
 
-	for (uint32_t i = 0; i < code_length; i += 32)
+	uint16x8_t accu0 = vdupq_n_u16(0);
+	uint16x8_t accu1 = vdupq_n_u16(0);
+	uint16x8_t accu2 = vdupq_n_u16(0);
+	uint16x8_t accu3 = vdupq_n_u16(0);
+
+	/* code_length is a multiple of 32: a column (8 dims) is two 16-byte
+	 * subquantizer blocks. Two columns' four entries per vector are added
+	 * as bytes, then widened once. */
+	uint32_t i = 0;
+
+	for (; i + 64 <= code_length; i += 64)
+	{
+		uint8x16_t c0 = vld1q_u8(codes + i);
+		uint8x16_t c1 = vld1q_u8(codes + i + 16);
+		uint8x16_t c2 = vld1q_u8(codes + i + 32);
+		uint8x16_t c3 = vld1q_u8(codes + i + 48);
+		uint8x16_t t0 = vld1q_u8(lut + i);
+		uint8x16_t t1 = vld1q_u8(lut + i + 16);
+		uint8x16_t t2 = vld1q_u8(lut + i + 32);
+		uint8x16_t t3 = vld1q_u8(lut + i + 48);
+
+		uint8x16_t lo = vaddq_u8(
+				vaddq_u8(vqtbl1q_u8(t0, vandq_u8(c0, lo_mask)),
+						 vqtbl1q_u8(t1, vandq_u8(c1, lo_mask))),
+				vaddq_u8(vqtbl1q_u8(t2, vandq_u8(c2, lo_mask)),
+						 vqtbl1q_u8(t3, vandq_u8(c3, lo_mask))));
+		uint8x16_t hi = vaddq_u8(
+				vaddq_u8(vqtbl1q_u8(t0, vshrq_n_u8(c0, 4)),
+						 vqtbl1q_u8(t1, vshrq_n_u8(c1, 4))),
+				vaddq_u8(vqtbl1q_u8(t2, vshrq_n_u8(c2, 4)),
+						 vqtbl1q_u8(t3, vshrq_n_u8(c3, 4))));
+
+		ACCUM_RES(lo, accu0, accu1);
+		ACCUM_RES(hi, accu2, accu3);
+	}
+
+	if (i < code_length)
 	{
 		uint8x16_t c0 = vld1q_u8(codes + i);
 		uint8x16_t c1 = vld1q_u8(codes + i + 16);
 		uint8x16_t t0 = vld1q_u8(lut + i);
 		uint8x16_t t1 = vld1q_u8(lut + i + 16);
 
-		uint8x16_t lo0 = vandq_u8(c0, lo_mask);
-		uint8x16_t hi0 = vshrq_n_u8(c0, 4);
-		uint8x16_t lo1 = vandq_u8(c1, lo_mask);
-		uint8x16_t hi1 = vshrq_n_u8(c1, 4);
+		uint8x16_t lo = vaddq_u8(vqtbl1q_u8(t0, vandq_u8(c0, lo_mask)),
+								 vqtbl1q_u8(t1, vandq_u8(c1, lo_mask)));
+		uint8x16_t hi = vaddq_u8(vqtbl1q_u8(t0, vshrq_n_u8(c0, 4)),
+								 vqtbl1q_u8(t1, vshrq_n_u8(c1, 4)));
 
-		uint8x16_t rlo0 = vqtbl1q_u8(t0, lo0);
-		uint8x16_t rhi0 = vqtbl1q_u8(t0, hi0);
-		uint8x16_t rlo1 = vqtbl1q_u8(t1, lo1);
-		uint8x16_t rhi1 = vqtbl1q_u8(t1, hi1);
-
-		ACCUM_RES(rlo0, accu0a, accu1a);
-		ACCUM_RES(rhi0, accu2a, accu3a);
-		ACCUM_RES(rlo1, accu0b, accu1b);
-		ACCUM_RES(rhi1, accu2b, accu3b);
+		ACCUM_RES(lo, accu0, accu1);
+		ACCUM_RES(hi, accu2, accu3);
 	}
-
-	uint16x8_t accu0 = vaddq_u16(accu0a, accu0b);
-	uint16x8_t accu1 = vaddq_u16(accu1a, accu1b);
-	uint16x8_t accu2 = vaddq_u16(accu2a, accu2b);
-	uint16x8_t accu3 = vaddq_u16(accu3a, accu3b);
 
 	/* Remove upper byte contamination from even-byte accumulators */
 	accu0 = vsubq_u16(accu0, vshlq_n_u16(accu1, 8));
@@ -155,7 +174,7 @@ vs_fastscan_build_lut_neon(
 		if (range < VS_FASTSCAN_MIN_RANGE)
 			range = VS_FASTSCAN_MIN_RANGE;
 		*bias_out = vaddvq_f32(neg);
-		delta	  = range / (float)UINT8_MAX;
+		delta	  = range / (float)VS_FASTSCAN_LUT_MAX;
 	}
 	else
 		delta = vs_fastscan_lut_scale(transformed, dim, bias_out);
