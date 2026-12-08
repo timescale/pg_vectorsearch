@@ -185,6 +185,7 @@ uint32_t prism_query_execute(
 #define PRISM_PROBE_PATIENCE_FLOOR	  16
 void prism_query_set_probe_patience(double patience);
 void prism_query_set_probe_patience_min(int32_t min_lists);
+void prism_query_set_rerank_prune(double scale);
 
 /* Cap the exact-rerank candidate pool: 0 = automatic (3 * k *
  * nprobe^0.15, growing further under noisy estimates), -1 = unlimited,

@@ -47,6 +47,14 @@ static int	  prism_probe_expand_limit	= PRISM_PROBE_EXPAND_LIMIT_DEFAULT;
 static double prism_probe_patience		= 0.0;
 static int	  prism_probe_patience_min	= 0;
 
+static double prism_rerank_prune = 0.0;
+
+static void
+vs_rerank_prune_assign_hook(double newval, void *extra)
+{
+	prism_query_set_rerank_prune(newval);
+}
+
 static void
 vs_recent_buffers_assign_hook(bool newval, void *extra)
 {
@@ -450,6 +458,23 @@ _PG_init(void)
 			0,
 			NULL,
 			vs_probe_patience_min_assign_hook,
+			NULL);
+
+	DefineCustomRealVariable(
+			VS_GUC_PREFIX ".rerank_prune",
+			"Skips rerank candidates that cannot beat the head of the pool.",
+			"The first 2 * k candidates are reranked first. The rest are "
+			"reranked only where their estimated distance, less this factor "
+			"times its error bound, is below the exact k-th distance found. "
+			"0 (the default) reranks the whole pool; 1 uses the full bound.",
+			&prism_rerank_prune,
+			0.0,
+			0.0,
+			100.0,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_rerank_prune_assign_hook,
 			NULL);
 
 	DefineCustomIntVariable(

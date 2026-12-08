@@ -759,6 +759,127 @@ prism_query_now_ns(void)
 	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
+/*
+ * Rerank pruning (prism.rerank_prune). The pool is ordered by estimated
+ * distance, so its head almost always holds most of the answer. Reranking
+ * the head first gives an exact k-th distance, and the rest of the pool is
+ * then reranked only where an estimate less its error bound, scaled by this
+ * factor, could still beat it. 0 reranks the whole pool in one pass.
+ */
+static double g_rerank_prune = 0.0;
+
+void
+prism_query_set_rerank_prune(double scale)
+{
+	g_rerank_prune = scale;
+}
+
+/* Candidates the first pass reranks, per result asked for. */
+#define PRISM_RERANK_HEAD_PER_K 2
+
+static bool
+rerank_in_two_passes(
+		PrismQueryState *qs,
+		VsStorage		*ps,
+		const float		*qvec,
+		uint32_t		 ncands,
+		uint32_t		 k,
+		bool			 collect_ties)
+{
+	uint32_t head = PRISM_RERANK_HEAD_PER_K * k;
+	float	 to_estimate;
+
+	/* An exact distance in the units of the estimates. */
+	if (qs->index->metric == DISTANCE_L2)
+		to_estimate = 1.0f;
+	else if (qs->index->metric == DISTANCE_COSINE)
+		to_estimate = 2.0f;
+	else
+		return false;
+
+	if (g_rerank_prune <= 0.0 || collect_ties || ncands <= head)
+		return false;
+
+	Dimension dim = qs->index->dim;
+	uint32_t  n1  = vs_storage_rerank(
+			 ps,
+			 qvec,
+			 dim,
+			 qs->candidates,
+			 head,
+			 k,
+			 false,
+			 qs->result_order,
+			 qs->result_dists);
+
+	if (n1 > k)
+		n1 = k;
+
+	/* Without k exact results nothing bounds the rest. */
+	Distance bound = n1 == k ? qs->result_dists[k - 1] * to_estimate : FLT_MAX;
+	float	 scale = (float)g_rerank_prune;
+	uint32_t ntail = 0;
+
+	for (uint32_t i = head; i < ncands; i++)
+	{
+		const VsTopKEntry *c = &qs->candidates[i];
+
+		if (c->distance - scale * c->error < bound)
+			qs->candidates[head + ntail++] = *c;
+	}
+
+	if (ntail == 0)
+	{
+		qs->nresults = n1;
+		return true;
+	}
+
+	uint32_t *order2 = vs_alloc(ntail * sizeof(uint32_t));
+	Distance *dists2 = vs_alloc(ntail * sizeof(Distance));
+	uint32_t *order1 = vs_alloc(k * sizeof(uint32_t));
+	Distance *dists1 = vs_alloc(k * sizeof(Distance));
+	uint32_t  n2	 = vs_storage_rerank(
+			 ps,
+			 qvec,
+			 dim,
+			 qs->candidates + head,
+			 ntail,
+			 k,
+			 false,
+			 order2,
+			 dists2);
+
+	if (n2 > k)
+		n2 = k;
+	memcpy(order1, qs->result_order, n1 * sizeof(uint32_t));
+	memcpy(dists1, qs->result_dists, n1 * sizeof(Distance));
+
+	/* Merge the two sorted result lists. */
+	uint32_t a = 0, b = 0, n = 0;
+
+	while (n < k && (a < n1 || b < n2))
+	{
+		if (b == n2 || (a < n1 && dists1[a] <= dists2[b]))
+		{
+			qs->result_order[n] = order1[a];
+			qs->result_dists[n] = dists1[a++];
+		}
+		else
+		{
+			qs->result_order[n] = head + order2[b];
+			qs->result_dists[n] = dists2[b++];
+		}
+		n++;
+	}
+	qs->nresults = n;
+
+	vs_free(order2);
+	vs_free(dists2);
+	vs_free(order1);
+	vs_free(dists1);
+	return true;
+}
+
 uint32_t
 prism_query_route(
 		PrismQueryState			 *qs,
@@ -1016,7 +1137,12 @@ prism_query_execute(
 	t2 = prism_query_now_ns();
 
 	/* Rerank with exact distances if enabled and storage supports it */
-	if (can_rerank && ncands > 0)
+	if (can_rerank && ncands > 0 &&
+		rerank_in_two_passes(qs, ps, qvec, ncands, k, collect_ties))
+	{
+		/* qs->nresults is set */
+	}
+	else if (can_rerank && ncands > 0)
 	{
 		qs->nresults = vs_storage_rerank(
 				ps,
