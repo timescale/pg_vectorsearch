@@ -652,6 +652,44 @@ void vs_rabitq_inner_product_multi(
 		float		  *results);
 
 /*
+ * Bit-sliced multi-candidate inner product.
+ *
+ * Scores a 1-bit code against a query quantized to VS_RABITQ_SLICE_BITS bits
+ * per dimension, as transformed[j] ~= lo + delta * u[j]. The inner product
+ * then is lo * popcount(x) + delta * sum_b 2^b * popcount(x & plane_b), which
+ * costs a few AND+popcount passes over the code where the float kernel adds
+ * one float per dimension. The query's rounding error is small next to the
+ * 1-bit code's own estimation error.
+ *
+ * planes holds the query's bit planes interleaved in 16-byte chunks: byte i
+ * of plane b is at planes[(i / 16) * 16 * VS_RABITQ_SLICE_BITS + b * 16 +
+ * i % 16]. Size it with VS_RABITQ_SLICE_PLANES_BYTES.
+ */
+#define VS_RABITQ_SLICE_BITS 4
+#define VS_RABITQ_SLICE_PLANES_BYTES(dim) \
+	((size_t)((VS_RABITQ_BYTES(dim) + 15) / 16) * 16 * VS_RABITQ_SLICE_BITS)
+
+/* True when a SIMD kernel exists that makes the sliced path the faster one. */
+bool vs_rabitq_sliced_available(void);
+
+void vs_rabitq_slice_query(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*planes,
+		float		*lo,
+		float		*delta);
+
+void vs_rabitq_inner_product_multi_sliced(
+		const uint8_t *planes,
+		float		   lo,
+		float		   delta,
+		const uint8_t *bits,
+		uint32_t	   stride,
+		Dimension	   dim,
+		uint32_t	   count,
+		float		  *results);
+
+/*
  * Batch distance using multi-candidate inner product
  *
  * Same interface as vs_rabitq_distance_batch() but uses the
@@ -782,6 +820,21 @@ void vs_rabitq_extract_signs_neon(
 		const float *transformed, uint8_t *bits, Dimension dim);
 void vs_rabitq_inner_product_multi_neon(
 		const float	  *transformed,
+		const uint8_t *bits,
+		uint32_t	   stride,
+		Dimension	   dim,
+		uint32_t	   count,
+		float		  *results);
+void vs_rabitq_slice_query_neon(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*planes,
+		float		*lo,
+		float		*delta);
+void vs_rabitq_inner_product_multi_sliced_neon(
+		const uint8_t *planes,
+		float		   lo,
+		float		   delta,
 		const uint8_t *bits,
 		uint32_t	   stride,
 		Dimension	   dim,

@@ -64,6 +64,14 @@ typedef struct VsStorageOps
 	 */
 	void (*prefetch)(VsStorage *self, BlockNumber blkno);
 
+	/*
+	 * As prefetch, for nblocks consecutive pages starting at blkno, as one
+	 * request. Blocks past the end of the storage are ignored. NULL =
+	 * unsupported; callers reach it through vs_storage_prefetch_range().
+	 */
+	void (*prefetch_range)(
+			VsStorage *self, BlockNumber blkno, uint32_t nblocks);
+
 	/* Write path (durability/WAL is internal to implementation) */
 	Page (*write_page)(VsStorage *self, BlockNumber blkno);
 	Page (*new_page)(VsStorage *self, BlockNumber *blkno_out);
@@ -148,6 +156,14 @@ vs_storage_prefetch(VsStorage *s, BlockNumber blkno)
 {
 	if (s != NULL && s->ops->prefetch != NULL && blkno != InvalidBlockNumber)
 		s->ops->prefetch(s, blkno);
+}
+
+static inline void
+vs_storage_prefetch_range(VsStorage *s, BlockNumber blkno, uint32_t nblocks)
+{
+	if (s != NULL && s->ops->prefetch_range != NULL &&
+		blkno != InvalidBlockNumber && nblocks > 0)
+		s->ops->prefetch_range(s, blkno, nblocks);
 }
 
 static inline Page

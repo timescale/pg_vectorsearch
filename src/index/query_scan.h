@@ -109,6 +109,15 @@ typedef struct PrismQueryState
 	 * Sized to max_nprobe at init. */
 	float	 *probe_dists;
 	uint32_t *probe_order;
+	/* Where each routed list continues after its head, as the re-rank read
+	 * it off the head; the scan reads those runs ahead. */
+	BlockNumber *probe_next;
+	/* Heads of the lists scanned so far, in scan order, and (once adaptive
+	 * probing routes a second stage) a hash set of them. */
+	BlockNumber *scanned_heads;
+	BlockNumber *visited;
+	uint32_t	 visited_mask;
+	uint32_t	 visited_count;
 	/* Spilled layout only: the references the probe re-rank gathered, kept
 	 * for the scan pass so a reference chain is read once per query, and
 	 * the block each list's entries begin on. Sized to the routed set the
@@ -166,6 +175,17 @@ uint32_t prism_query_execute(
 		bool			 keep_ties,
 		PrismQueryStats *stats);
 
+/*
+ * Adaptive probing (prism.probe_patience, prism.probe_patience_min): stop a
+ * scan once more lists than max(min_lists, patience * rank of the last list
+ * that improved the top-k) have gone by without improving it. patience 0
+ * turns it off; min_lists 0 derives the floor from nprobe.
+ */
+#define PRISM_PROBE_PATIENCE_AUTO_DIV 16
+#define PRISM_PROBE_PATIENCE_FLOOR	  16
+void prism_query_set_probe_patience(double patience);
+void prism_query_set_probe_patience_min(int32_t min_lists);
+
 /* Cap the exact-rerank candidate pool: 0 = automatic (3 * k *
  * nprobe^0.15, growing further under noisy estimates), -1 = unlimited,
  * positive = absolute cap (never effective below k). */
@@ -210,11 +230,16 @@ uint32_t prism_query_beam_width(
  *
  * 1.0 means no expansion (identity). Enabled by default (2.0): gains
  * saturate around a factor of 2. The extra routed candidates are
- * capped (PRISM_PROBE_EXPAND_MAX_EXTRA) so overhead stays bounded at
+ * capped (prism.probe_expand_limit) so overhead stays bounded at
  * large nprobe, and the phase is skipped for indexes whose centroid
  * pages are exact (float/half) — there is no ordering noise to fix.
  */
 void prism_query_set_probe_expand(double expand);
+
+/* Most extra candidates the expansion routes beyond nprobe. */
+#define PRISM_PROBE_EXPAND_LIMIT_DEFAULT 256
+void	 prism_query_set_probe_expand_limit(uint32_t extra);
+uint32_t prism_query_probe_expand_limit(void);
 
 /*
  * Route a vector to its nearest leaf posting list(s) — the centroid-search
@@ -242,6 +267,9 @@ uint32_t prism_query_route(
  * a meaningful set, capped at 2048 (past the measured range; explicit
  * settings go higher), and never above nlist itself.
  */
+/* Most posting lists one scan routes to, and the ceiling of prism.nprobe. */
+#define PRISM_MAX_NPROBE 65536
+
 uint32_t prism_auto_nprobe(uint32_t nlist);
 
 /*

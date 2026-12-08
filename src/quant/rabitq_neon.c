@@ -15,6 +15,8 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 
 #include <arm_neon.h>
+#include <math.h>
+#include <string.h>
 
 #include "algo/simd_utils.h"
 #include "core/types.h"
@@ -335,6 +337,165 @@ vs_rabitq_inner_product_multi_neon(
 	{
 		results[i] = vs_rabitq_inner_product_neon(
 				transformed, bits + (size_t)i * stride, dim);
+	}
+}
+
+/*
+ * Quantize the query to VS_RABITQ_SLICE_BITS bits per dimension and lay its
+ * bit planes out for vs_rabitq_inner_product_multi_sliced_neon.
+ */
+void
+vs_rabitq_slice_query_neon(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*planes,
+		float		*lo_out,
+		float		*delta_out)
+{
+	const uint32_t levels = (1u << VS_RABITQ_SLICE_BITS) - 1;
+	Dimension	   i	  = 0;
+	float		   lo	  = transformed[0];
+	float		   hi	  = transformed[0];
+
+	if (dim >= 4)
+	{
+		float32x4_t vlo = vld1q_f32(transformed);
+		float32x4_t vhi = vlo;
+
+		for (i = 4; i + 4 <= dim; i += 4)
+		{
+			float32x4_t t = vld1q_f32(transformed + i);
+			vlo			  = vminq_f32(vlo, t);
+			vhi			  = vmaxq_f32(vhi, t);
+		}
+		lo = vminvq_f32(vlo);
+		hi = vmaxvq_f32(vhi);
+	}
+	for (; i < dim; i++)
+	{
+		if (transformed[i] < lo)
+			lo = transformed[i];
+		if (transformed[i] > hi)
+			hi = transformed[i];
+	}
+
+	float delta = (hi - lo) / (float)levels;
+	float inv	= delta > 0.0f ? 1.0f / delta : 0.0f;
+
+	*lo_out	   = lo;
+	*delta_out = delta;
+
+	memset(planes, 0, VS_RABITQ_SLICE_PLANES_BYTES(dim));
+
+	static const uint8_t bit_weights[16] =
+			{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+	const uint8x16_t  weights = vld1q_u8(bit_weights);
+	const float32x4_t vlo4	  = vdupq_n_f32(lo);
+	const float32x4_t vinv	  = vdupq_n_f32(inv);
+	const uint32x4_t  vmax	  = vdupq_n_u32(levels);
+
+	/* 16 dimensions give two bytes of every plane. */
+	for (i = 0; i + 16 <= dim; i += 16)
+	{
+		uint16x4_t n[4];
+
+		for (int k = 0; k < 4; k++)
+		{
+			float32x4_t t = vld1q_f32(transformed + i + 4 * k);
+			uint32x4_t	u = vcvtnq_u32_f32(vmulq_f32(vsubq_f32(t, vlo4), vinv));
+
+			n[k] = vmovn_u32(vminq_u32(u, vmax));
+		}
+
+		uint8x16_t u8 = vcombine_u8(
+				vmovn_u16(vcombine_u16(n[0], n[1])),
+				vmovn_u16(vcombine_u16(n[2], n[3])));
+		uint32_t byte  = i / 8;
+		uint8_t *chunk = planes + (size_t)(byte / 16) * 16 * VS_RABITQ_SLICE_BITS;
+
+		for (int b = 0; b < VS_RABITQ_SLICE_BITS; b++)
+		{
+			uint8x16_t set =
+					vandq_u8(vtstq_u8(u8, vdupq_n_u8((uint8_t)(1u << b))), weights);
+
+			chunk[b * 16 + byte % 16]	  = vaddv_u8(vget_low_u8(set));
+			chunk[b * 16 + byte % 16 + 1] = vaddv_u8(vget_high_u8(set));
+		}
+	}
+
+	for (; i < dim; i++)
+	{
+		float	 q = (transformed[i] - lo) * inv;
+		uint32_t u = (uint32_t)lrintf(q);
+
+		if (u > levels)
+			u = levels;
+
+		uint32_t byte  = i / 8;
+		uint8_t *chunk = planes + (size_t)(byte / 16) * 16 * VS_RABITQ_SLICE_BITS;
+
+		for (int b = 0; b < VS_RABITQ_SLICE_BITS; b++)
+			if (u & (1u << b))
+				chunk[b * 16 + byte % 16] |= (uint8_t)(1u << (i % 8));
+	}
+}
+
+/*
+ * NEON bit-sliced multi-candidate inner product. Each 16-byte chunk of a
+ * code is ANDed with the query's four bit planes; the per-byte popcounts,
+ * weighted by plane, stay below 256 and widen into 16-bit lanes.
+ */
+void
+vs_rabitq_inner_product_multi_sliced_neon(
+		const uint8_t *planes,
+		float		   lo,
+		float		   delta,
+		const uint8_t *bits,
+		uint32_t	   stride,
+		Dimension	   dim,
+		uint32_t	   count,
+		float		  *results)
+{
+	_Static_assert(VS_RABITQ_SLICE_BITS == 4, "kernel is written for 4 planes");
+
+	uint32_t bytes	= VS_RABITQ_BYTES(dim);
+	uint32_t chunks = bytes / 16;
+
+	for (uint32_t e = 0; e < count; e++)
+	{
+		const uint8_t *x		= bits + (size_t)e * stride;
+		uint16x8_t	   weighted = vdupq_n_u16(0);
+		uint16x8_t	   ones		= vdupq_n_u16(0);
+
+		for (uint32_t c = 0; c < chunks; c++)
+		{
+			const uint8_t *p  = planes + (size_t)c * 64;
+			uint8x16_t	   v  = vld1q_u8(x + (size_t)c * 16);
+			uint8x16_t	   c0 = vcntq_u8(vandq_u8(v, vld1q_u8(p)));
+			uint8x16_t	   c1 = vcntq_u8(vandq_u8(v, vld1q_u8(p + 16)));
+			uint8x16_t	   c2 = vcntq_u8(vandq_u8(v, vld1q_u8(p + 32)));
+			uint8x16_t	   c3 = vcntq_u8(vandq_u8(v, vld1q_u8(p + 48)));
+			uint8x16_t	   lo2 = vaddq_u8(c0, vshlq_n_u8(c1, 1));
+			uint8x16_t	   hi2 = vaddq_u8(vshlq_n_u8(c2, 2), vshlq_n_u8(c3, 3));
+
+			weighted = vpadalq_u8(weighted, vaddq_u8(lo2, hi2));
+			ones	 = vpadalq_u8(ones, vcntq_u8(v));
+		}
+
+		uint32_t wsum = vaddlvq_u16(weighted);
+		uint32_t pop  = vaddlvq_u16(ones);
+
+		for (uint32_t i = chunks * 16; i < bytes; i++)
+		{
+			const uint8_t *p = planes + (size_t)chunks * 64 + (i % 16);
+			uint8_t		   v = x[i];
+
+			pop += (uint32_t)__builtin_popcount(v);
+			for (int b = 0; b < VS_RABITQ_SLICE_BITS; b++)
+				wsum += (uint32_t)__builtin_popcount(v & p[b * 16]) << b;
+		}
+
+		results[e] = lo * (float)pop + delta * (float)wsum;
 	}
 }
 

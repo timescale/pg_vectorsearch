@@ -1331,6 +1331,53 @@ vs_rabitq_distance_batch(
 	}
 }
 
+bool
+vs_rabitq_sliced_available(void)
+{
+#if defined(VS_SIMD_FULL) && (defined(__aarch64__) || defined(_M_ARM64))
+	return (vs_detect_simd() & SIMD_NEON) != 0;
+#else
+	return false;
+#endif
+}
+
+void
+vs_rabitq_slice_query(
+		const float *transformed,
+		Dimension	 dim,
+		uint8_t		*planes,
+		float		*lo,
+		float		*delta)
+{
+#if defined(VS_SIMD_FULL) && (defined(__aarch64__) || defined(_M_ARM64))
+	vs_rabitq_slice_query_neon(transformed, dim, planes, lo, delta);
+#else
+	(void)transformed, (void)dim, (void)planes, (void)lo, (void)delta;
+	vs_error("bit-sliced RaBitQ kernel is not available on this platform");
+#endif
+}
+
+void
+vs_rabitq_inner_product_multi_sliced(
+		const uint8_t *planes,
+		float		   lo,
+		float		   delta,
+		const uint8_t *bits,
+		uint32_t	   stride,
+		Dimension	   dim,
+		uint32_t	   count,
+		float		  *results)
+{
+#if defined(VS_SIMD_FULL) && (defined(__aarch64__) || defined(_M_ARM64))
+	vs_rabitq_inner_product_multi_sliced_neon(
+			planes, lo, delta, bits, stride, dim, count, results);
+#else
+	(void)planes, (void)lo, (void)delta, (void)bits, (void)stride, (void)dim;
+	(void)count, (void)results;
+	vs_error("bit-sliced RaBitQ kernel is not available on this platform");
+#endif
+}
+
 void
 vs_rabitq_inner_product_multi(
 		const float	  *transformed,

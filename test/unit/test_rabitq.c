@@ -2738,3 +2738,132 @@ TEST(batch_symmetric_with_bound_lower_bounds_valid)
 	vs_free(vectors);
 	vs_rabitq_destroy(params);
 }
+
+/*
+ * The bit-sliced kernel scores a code against a query rounded to
+ * VS_RABITQ_SLICE_BITS bits per dimension, so it tracks the float kernel to
+ * within the rounding step rather than bit for bit. The dimensions cover a
+ * whole number of 16-byte chunks, a byte tail, and a bit tail.
+ */
+TEST(sliced_tracks_float_kernel)
+{
+	if (!vs_rabitq_sliced_available())
+	{
+		TEST_PRINT("no sliced kernel on this platform, skipping\n");
+		return;
+	}
+
+	const Dimension dims[]	= {64, 100, 128, 200, 768, 1024, 1027};
+	const uint32_t	count	= 37;
+	uint32_t		rng		= 12345;
+
+	for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); d++)
+	{
+		Dimension dim	 = dims[d];
+		uint32_t  bytes	 = VS_RABITQ_BYTES(dim);
+		uint32_t  stride = bytes + 20; /* codes sit inside wider entries */
+
+		float	*transformed = vs_alloc(dim * sizeof(float));
+		uint8_t *entries	 = vs_alloc((size_t)count * stride);
+		uint8_t *planes		 = vs_alloc(VS_RABITQ_SLICE_PLANES_BYTES(dim));
+		float	*exact		 = vs_alloc(count * sizeof(float));
+		float	*sliced		 = vs_alloc(count * sizeof(float));
+
+		for (Dimension j = 0; j < dim; j++)
+		{
+			rng			   = rng * 1664525u + 1013904223u;
+			transformed[j] = (float)(rng >> 8) / (float)(1u << 24) - 0.4f;
+		}
+		memset(entries, 0xA5, (size_t)count * stride);
+		for (uint32_t i = 0; i < count; i++)
+		{
+			uint8_t *code = entries + (size_t)i * stride;
+
+			memset(code, 0, bytes);
+			for (Dimension j = 0; j < dim; j++)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				if (rng & 0x10000)
+					code[j / 8] |= (uint8_t)(1u << (j % 8));
+			}
+		}
+
+		float lo, delta;
+
+		vs_rabitq_slice_query(transformed, dim, planes, &lo, &delta);
+		vs_rabitq_inner_product_multi(
+				transformed, entries, stride, dim, count, exact);
+		vs_rabitq_inner_product_multi_sliced(
+				planes, lo, delta, entries, stride, dim, count, sliced);
+
+		ASSERT_TRUE(delta > 0.0f, "a spread-out query has a rounding step");
+
+		float inv = 1.0f / delta;
+
+		for (uint32_t i = 0; i < count; i++)
+		{
+			const uint8_t *code = entries + (size_t)i * stride;
+			float		   rounded = 0.0f;
+			char		   msg[128];
+
+			/* What the kernel should compute: the same sum over the
+			 * query rounded to the kernel's levels. */
+			for (Dimension j = 0; j < dim; j++)
+				if (code[j / 8] & (1u << (j % 8)))
+					rounded += lo +
+							   delta * (float)lrintf((transformed[j] - lo) * inv);
+
+			snprintf(
+					msg,
+					sizeof(msg),
+					"dim=%u vec %u: exact=%.5f rounded=%.5f sliced=%.5f",
+					dim,
+					i,
+					exact[i],
+					rounded,
+					sliced[i]);
+			/* A level's worth of slack for a value that rounds the other
+			 * way under a differently contracted multiply. */
+			ASSERT_FLOAT_EQ(rounded, sliced[i], delta + 1e-3f, msg);
+			/* Each set dimension is off by at most half a step. */
+			ASSERT_FLOAT_EQ(
+					exact[i], sliced[i], 0.5f * delta * (float)dim + 1e-3f, msg);
+		}
+
+		vs_free(sliced);
+		vs_free(exact);
+		vs_free(planes);
+		vs_free(entries);
+		vs_free(transformed);
+	}
+}
+
+/* A constant query has no spread to quantize and must still score exactly. */
+TEST(sliced_constant_query)
+{
+	if (!vs_rabitq_sliced_available())
+	{
+		TEST_PRINT("no sliced kernel on this platform, skipping\n");
+		return;
+	}
+
+	const Dimension dim	  = 96;
+	uint32_t		bytes = VS_RABITQ_BYTES(dim);
+	float			transformed[96];
+	uint8_t			code[12];
+	uint8_t		   *planes = vs_alloc(VS_RABITQ_SLICE_PLANES_BYTES(dim));
+	float			lo, delta, exact, sliced;
+
+	for (Dimension j = 0; j < dim; j++)
+		transformed[j] = 0.25f;
+	for (uint32_t i = 0; i < bytes; i++)
+		code[i] = (uint8_t)(i * 37 + 5);
+
+	vs_rabitq_slice_query(transformed, dim, planes, &lo, &delta);
+	vs_rabitq_inner_product_multi(transformed, code, bytes, dim, 1, &exact);
+	vs_rabitq_inner_product_multi_sliced(
+			planes, lo, delta, code, bytes, dim, 1, &sliced);
+
+	ASSERT_FLOAT_EQ(exact, sliced, 1e-4, "constant query scores exactly");
+	vs_free(planes);
+}

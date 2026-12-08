@@ -215,6 +215,38 @@ pg_prefetch_page(VsStorage *self, BlockNumber blkno)
 	PrefetchBuffer(s->index, MAIN_FORKNUM, blkno);
 }
 
+/*
+ * Prefetch a run of consecutive index pages with one request, so that the
+ * kernel reads a posting list's continuation pages in one piece while the
+ * scan is still busy with earlier lists. Unlike pg_prefetch_page this does
+ * not look the pages up in shared buffers first: a run is a dozen pages, and
+ * advising the kernel about pages it already holds costs less than the
+ * lookups.
+ */
+static void
+pg_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
+{
+	VsPgStorage *s = PG_STORAGE(self);
+
+	if (effective_io_concurrency == 0)
+		return;
+
+	if (s->prefetch_nblocks == 0)
+		s->prefetch_nblocks = RelationGetNumberOfBlocks(s->index);
+	if (blkno >= s->prefetch_nblocks)
+		return;
+	if (nblocks > s->prefetch_nblocks - blkno)
+		nblocks = s->prefetch_nblocks - blkno;
+
+	/* A run that crosses a segment boundary is advised up to the boundary. */
+	BlockNumber seg_left = RELSEG_SIZE - blkno % RELSEG_SIZE;
+
+	if (nblocks > seg_left)
+		nblocks = seg_left;
+
+	smgrprefetch(RelationGetSmgr(s->index), MAIN_FORKNUM, blkno, (int)nblocks);
+}
+
 /* ----------------------------------------------------------------
  * Write path
  * ---------------------------------------------------------------- */
@@ -646,6 +678,7 @@ static const VsStorageOps pg_storage_ops = {
 		.read_page	  = pg_read_page,
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,
@@ -682,6 +715,7 @@ static const VsStorageOps pg_storage_readstream_ops = {
 		.read_page	  = pg_read_page,
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,
@@ -694,6 +728,7 @@ static const VsStorageOps pg_storage_inspect_ops = {
 		.read_page	  = pg_read_page_nocache,
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,

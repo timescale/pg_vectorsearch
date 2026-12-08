@@ -39,7 +39,9 @@ query scans the `nprobe` clusters nearest the query vector.
   recall at several times the throughput.
 - **Raise it** for recall-critical queries; returns diminish past a
   few times the auto value. `SET LOCAL` lets a single transaction pay
-  for recall only where it matters.
+  for recall only where it matters. At a high nprobe most queries stop
+  finding anything long before the last cluster; `prism.probe_patience`
+  (below) lets those stop early.
 
 ### prism.query_limit (GUC, query time)
 
@@ -167,7 +169,10 @@ Take effect per session or per query.
 | `prism.fastscan_bits` | `16` | 8 = faster scans, more estimation error. | Fastscan lookup-table precision. | Controlled experiments. |
 | `prism.centroid_beam_scale` | `0.5` | Higher = slightly higher recall, slower queries. | Routing beam width as a fraction of nprobe (with a floor of 80 candidates, never more than nprobe). | Raise toward 1.0 to chase the last recall fraction at high nprobe. |
 | `prism.centroid_error_scale` | `0` | Above 0: much slower routing for negligible recall. | Widens the routing beam by the RaBitQ error margin. | Rarely. Above 0, routing gets much slower for negligible recall. |
-| `prism.probe_expand` | `2.0` | Slightly higher recall for a little routing work. | Routes extra leaf candidates and re-ranks probe order by exact centroid distance, fixing compressed-routing noise. Gains saturate at 2.0; capped internally. | Rarely. The default is already where the gains saturate. |
+| `prism.probe_expand` | `2.0` | Slightly higher recall for a little routing work. | Routes extra leaf candidates and re-ranks probe order by exact centroid distance, fixing compressed-routing noise. Gains saturate at 2.0; the extra candidates are capped by `prism.probe_expand_limit`. | Rarely. The default is already where the gains saturate. |
+| `prism.probe_expand_limit` | `256` | Higher = higher recall at large nprobe for one page read per extra candidate. | Most extra clusters `prism.probe_expand` routes beyond nprobe. | Raise it (to ~1000) together with adaptive probing at nprobe in the thousands. |
+| `prism.probe_patience` | `0` (off) | Much faster queries at high nprobe, for a small recall cost. | Adaptive probing: a scan stops before nprobe clusters once more of them than max(`prism.probe_patience_min`, patience x rank of the last cluster that improved the top-k) have gone by without improving it. Easy queries stop early, so nprobe only has to be paid for by the hard ones. | Recall targets above ~0.97 on large indexes, where a few hard queries set the nprobe everyone pays. Start at 8. |
+| `prism.probe_patience_min` | `0` (auto) | Higher = higher recall, slower easy queries. | Floor under the stopping rule, and the fewest clusters any query scans. Auto is nprobe / 16, at least 16. | Rarely; tune nprobe and `prism.probe_patience` first. |
 | `prism.recent_buffers` | `on` | Warm-query speed; small per-backend memory. | Backend-local buffer-id cache that skips the shared buffer-mapping lookup on warm re-pins. | Rarely. Off only to measure the cache. |
 | `prism.distance_mode` | `default` | Accuracy vs speed of distance estimates. | Per-session override of the index's `distance_mode`. | Rarely. Same caveat as the index `distance_mode`. |
 

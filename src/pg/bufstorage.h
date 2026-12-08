@@ -40,6 +40,9 @@ typedef struct VsPgStorage
 	DistanceMetric metric;	   /* distance metric for reranking */
 	bool		   build_mode; /* skip per-page WAL during build */
 	uint32_t	   read_count; /* debug: total page reads */
+	/* Index size when a range prefetch first asked, 0 before that. Bounds
+	 * range prefetches, which may not reach past the last segment. */
+	BlockNumber prefetch_nblocks;
 	/* Column type, from the opclass; rerank reads the heap attribute through
 	 * it. Resolved at init. */
 	const struct PrismIndexTypeInfo *type_info;

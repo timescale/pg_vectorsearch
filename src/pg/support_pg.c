@@ -43,6 +43,9 @@ int			prism_leaf_refine_threshold = 0;
 static bool prism_recent_buffers		= true;
 double		prism_probe_expand			= 2.0;
 static int	prism_rerank_pool			= 0;
+static int	  prism_probe_expand_limit	= PRISM_PROBE_EXPAND_LIMIT_DEFAULT;
+static double prism_probe_patience		= 0.0;
+static int	  prism_probe_patience_min	= 0;
 
 static void
 vs_recent_buffers_assign_hook(bool newval, void *extra)
@@ -54,6 +57,24 @@ static void
 vs_probe_expand_assign_hook(double newval, void *extra)
 {
 	prism_query_set_probe_expand(newval);
+}
+
+static void
+vs_probe_expand_limit_assign_hook(int newval, void *extra)
+{
+	prism_query_set_probe_expand_limit((uint32_t)newval);
+}
+
+static void
+vs_probe_patience_assign_hook(double newval, void *extra)
+{
+	prism_query_set_probe_patience(newval);
+}
+
+static void
+vs_probe_patience_min_assign_hook(int newval, void *extra)
+{
+	prism_query_set_probe_patience_min((int32_t)newval);
 }
 
 static void
@@ -187,7 +208,7 @@ _PG_init(void)
 			&prism_nprobe,
 			0,
 			0,
-			10000,
+			PRISM_MAX_NPROBE,
 			PGC_USERSET,
 			0,
 			NULL,
@@ -361,8 +382,8 @@ _PG_init(void)
 			"routing; skipped automatically for indexes with exact "
 			"float/half centroids. 1.0 means no expansion (identity). "
 			"Gains saturate around 2 (the default); the extra routed "
-			"candidates are capped at 256, which bounds the overhead at "
-			"large nprobe while retaining nearly all of the recall gain.",
+			"candidates are capped by prism.probe_expand_limit, which "
+			"bounds the overhead at large nprobe.",
 			&prism_probe_expand,
 			2.0,
 			1.0,
@@ -371,6 +392,64 @@ _PG_init(void)
 			0,
 			NULL,
 			vs_probe_expand_assign_hook,
+			NULL);
+
+	DefineCustomIntVariable(
+			VS_GUC_PREFIX ".probe_expand_limit",
+			"Most extra clusters prism.probe_expand routes beyond nprobe.",
+			"Probe expansion routes nprobe * prism.probe_expand candidate "
+			"clusters and reads one page of each to rank them exactly. "
+			"This caps the extra candidates so that the ranking stays a "
+			"small share of the scan at large nprobe. Raising it finds "
+			"more of the truly nearest clusters at large nprobe, for one "
+			"page read per extra candidate.",
+			&prism_probe_expand_limit,
+			PRISM_PROBE_EXPAND_LIMIT_DEFAULT,
+			0,
+			PRISM_MAX_NPROBE,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_probe_expand_limit_assign_hook,
+			NULL);
+
+	DefineCustomRealVariable(
+			VS_GUC_PREFIX ".probe_patience",
+			"Stop a scan early once its top-k has stopped improving "
+			"(0 = off).",
+			"With adaptive probing a scan stops before reading nprobe "
+			"clusters once more of them than max(prism.probe_patience_min, "
+			"probe_patience * rank of the last cluster that improved the "
+			"top-k) have gone by without improving it. Queries whose "
+			"neighbours sit in the nearest clusters stop early, so nprobe "
+			"can be set for the hard queries without every query paying "
+			"for it. 0 (the default) scans nprobe clusters for every "
+			"query.",
+			&prism_probe_patience,
+			0.0,
+			0.0,
+			1000.0,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_probe_patience_assign_hook,
+			NULL);
+
+	DefineCustomIntVariable(
+			VS_GUC_PREFIX ".probe_patience_min",
+			"Fewest clusters without improvement before adaptive probing "
+			"stops a scan (0 = automatic).",
+			"The floor under prism.probe_patience's stopping rule, and so "
+			"the fewest clusters any query scans. 0 derives it as "
+			"nprobe / 16, at least 16.",
+			&prism_probe_patience_min,
+			0,
+			0,
+			PRISM_MAX_NPROBE,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_probe_patience_min_assign_hook,
 			NULL);
 
 	DefineCustomIntVariable(

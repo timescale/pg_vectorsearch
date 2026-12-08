@@ -62,6 +62,9 @@ prism_posting_scan_init(
 	scan->page_distances  = vs_alloc(max_entries_per_page * sizeof(Distance));
 	scan->page_scratch	  = vs_alloc(max_entries_per_page * sizeof(float));
 
+	if (vs_rabitq_sliced_available())
+		scan->sliced_planes = vs_alloc(VS_RABITQ_SLICE_PLANES_BYTES(dim));
+
 	scan->ref_format = ref_format;
 	scan->spilled	 = prism_posting_spilled(dim, ref_format);
 	if (scan->spilled || ref_format == PRISM_POSTING_REFERENCE_FLOAT16)
@@ -83,6 +86,11 @@ prism_posting_scan_cleanup(PrismPostingScan *scan)
 	vs_free(scan->page_scratch);
 	scan->page_distances = NULL;
 	scan->page_scratch	 = NULL;
+	if (scan->sliced_planes != NULL)
+	{
+		vs_free(scan->sliced_planes);
+		scan->sliced_planes = NULL;
+	}
 	if (scan->pt_ref != NULL)
 	{
 		vs_free(scan->pt_ref);
@@ -183,6 +191,7 @@ begin_cluster(
 	scan->fs_lut_valid	  = false;
 	scan->fs_stream_pos	  = 0;
 	scan->fs_next_group	  = 0;
+	scan->sliced_valid	  = false;
 	scan->pages_read	  = ref_pages;
 	scan->pages_skipped	  = 0;
 	scan->entries_scanned = 0;
@@ -296,6 +305,16 @@ prism_posting_scan_pt_centroid(const PrismPostingScan *scan)
 	return prism_posting_pt_centroid(scan->cur_page);
 }
 
+BlockNumber
+prism_posting_scan_next_blkno(const PrismPostingScan *scan)
+{
+	/* A flat buffer has no page trailer to read a link from. */
+	if (scan->cur_page == NULL ||
+		(scan->storage == NULL && scan->page_base == NULL))
+		return InvalidBlockNumber;
+	return prism_posting_opaque(scan->cur_page)->next_blkno;
+}
+
 void
 prism_posting_scan_begin_flat(
 		PrismPostingScan *scan, RaBitQQueryState *qstate, char *flat_buf)
@@ -315,6 +334,7 @@ prism_posting_scan_begin_flat(
 				(unsigned)hdr->entry_count,
 				scan->max_entries_cap);
 	scan->cur_count		  = hdr->entry_count;
+	scan->sliced_valid	  = false;
 	scan->pages_read	  = 1;
 	scan->pages_skipped	  = 0;
 	scan->entries_scanned = 0;
@@ -460,13 +480,36 @@ prism_posting_scan_aos_page(PrismPostingScan *scan, VsTopK *topk)
 	/* The exact count: every kernel scores the count % 4 tail itself, and
 	 * padding it would read entries past the last one, which at a wide
 	 * dimension is past the page. */
-	vs_rabitq_inner_product_multi(
-			scan->qstate->transformed,
-			bits_base,
-			entry_size,
-			dim,
-			count,
-			scratch);
+	if (scan->sliced_planes != NULL)
+	{
+		if (!scan->sliced_valid)
+		{
+			vs_rabitq_slice_query(
+					scan->qstate->transformed,
+					dim,
+					scan->sliced_planes,
+					&scan->sliced_lo,
+					&scan->sliced_delta);
+			scan->sliced_valid = true;
+		}
+		vs_rabitq_inner_product_multi_sliced(
+				scan->sliced_planes,
+				scan->sliced_lo,
+				scan->sliced_delta,
+				bits_base,
+				entry_size,
+				dim,
+				count,
+				scratch);
+	}
+	else
+		vs_rabitq_inner_product_multi(
+				scan->qstate->transformed,
+				bits_base,
+				entry_size,
+				dim,
+				count,
+				scratch);
 
 	/* Convert raw IPs to distances, reading f_add/f_rescale per
 	 * entry via the strided AoS accessor. */

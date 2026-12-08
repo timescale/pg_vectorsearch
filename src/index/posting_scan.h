@@ -79,6 +79,14 @@ typedef struct PrismPostingScan
 	Distance *page_distances; /* [max_entries_per_page] */
 	float	 *page_scratch;	  /* [max_entries_per_page] for IP scratch */
 
+	/* The cluster's query sliced into bit planes for the AoS kernel; NULL
+	 * where the platform has no sliced kernel. Built on the cluster's first
+	 * AoS page. */
+	uint8_t *sliced_planes;
+	float	 sliced_lo;
+	float	 sliced_delta;
+	bool	 sliced_valid;
+
 	/* Fastscan scratch buffers (NULL if fastscan not enabled) */
 	uint8_t *fs_lut;   /* query LUT */
 	int32_t *fs_accum; /* running sums, [MAX_INFLIGHT_GROUPS][32] */
@@ -171,6 +179,10 @@ void prism_posting_scan_end_cluster(PrismPostingScan *scan);
  * cluster's reference is known even when it holds no entries.
  */
 const float *prism_posting_scan_pt_centroid(const PrismPostingScan *scan);
+
+/* Block after the page the scan is on, InvalidBlockNumber at the chain's end
+ * or with no page open. Right after begin_cluster that page is the head. */
+BlockNumber prism_posting_scan_next_blkno(const PrismPostingScan *scan);
 
 /*
  * Score and prune a full cluster.

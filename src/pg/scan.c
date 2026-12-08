@@ -262,9 +262,10 @@ prism_beginscan(Relation index, int nkeys, int norderbys)
 	 * prism_query_execute exactly as they were against the old ceiling. */
 	uint32_t req_nprobe = prism_nprobe > 0 ? (uint32_t)prism_nprobe
 										   : prism_auto_nprobe(info.nlist);
-	uint32_t max_nprobe = req_nprobe + Min(req_nprobe, 256) + 16;
-	if (max_nprobe > 4096)
-		max_nprobe = 4096;
+	uint32_t max_nprobe = req_nprobe +
+						  Min(req_nprobe, prism_query_probe_expand_limit()) + 16;
+	if (max_nprobe > PRISM_MAX_NPROBE)
+		max_nprobe = PRISM_MAX_NPROBE;
 	if (max_nprobe > info.nlist)
 		max_nprobe = info.nlist;
 	ss->max_nprobe = max_nprobe;

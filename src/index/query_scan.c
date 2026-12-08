@@ -94,8 +94,10 @@ prism_query_state_init(
 
 	/* Probe-order scratch (exact centroid re-rank of the expanded
 	 * probe set; see prism_query_set_probe_expand). */
-	qs->probe_dists = vs_alloc(max_nprobe * sizeof(float));
-	qs->probe_order = vs_alloc(max_nprobe * sizeof(uint32_t));
+	qs->probe_dists	  = vs_alloc(max_nprobe * sizeof(float));
+	qs->probe_order	  = vs_alloc(max_nprobe * sizeof(uint32_t));
+	qs->scanned_heads = vs_alloc(max_nprobe * sizeof(BlockNumber));
+	qs->probe_next	  = vs_alloc(max_nprobe * sizeof(BlockNumber));
 	/* probe_refs / probe_entries (spilled layout only) are sized on the
 	 * first expanded probe set, to the clusters it routed: dim floats per
 	 * cluster is the largest buffer a scan state owns, and a query whose
@@ -227,12 +229,24 @@ static double g_probe_expand = 2.0;
  * the phase-A cost keeps growing linearly; capping the expansion keeps
  * the overhead bounded (measured to retain nearly all of the recall
  * gain at high nprobe). */
-#define PRISM_PROBE_EXPAND_MAX_EXTRA 256
+static uint32_t g_probe_expand_limit = PRISM_PROBE_EXPAND_LIMIT_DEFAULT;
 
 void
 prism_query_set_probe_expand(double expand)
 {
 	g_probe_expand = expand;
+}
+
+void
+prism_query_set_probe_expand_limit(uint32_t extra)
+{
+	g_probe_expand_limit = extra;
+}
+
+uint32_t
+prism_query_probe_expand_limit(void)
+{
+	return g_probe_expand_limit;
 }
 
 /*
@@ -309,8 +323,8 @@ prism_query_routed_clusters(
 	double	 expanded = (double)nprobe * g_probe_expand;
 	uint32_t n_route  = (uint32_t)(expanded + 0.5);
 
-	if (n_route > nprobe + PRISM_PROBE_EXPAND_MAX_EXTRA)
-		n_route = nprobe + PRISM_PROBE_EXPAND_MAX_EXTRA;
+	if (n_route > nprobe + g_probe_expand_limit)
+		n_route = nprobe + g_probe_expand_limit;
 	if (n_route > cap)
 		n_route = cap;
 	if (n_route < nprobe)
@@ -336,6 +350,116 @@ cmp_probe_order(const void *a, const void *b)
 	return 0;
 }
 
+/*
+ * Adaptive probing (prism.probe_patience). A query whose neighbours sit in
+ * the nearest few lists gains nothing from the rest of its nprobe budget,
+ * while one whose neighbours are scattered needs all of it. The scan
+ * therefore stops once a run of lists has gone by without improving the
+ * top-k: longer than max(patience_min, patience * rank of the last list
+ * that improved it). 0 turns it off and every query scans nprobe lists.
+ */
+static double g_probe_patience	   = 0.0;
+static int32_t g_probe_patience_min = 0;
+
+void
+prism_query_set_probe_patience(double patience)
+{
+	g_probe_patience = patience;
+}
+
+void
+prism_query_set_probe_patience_min(int32_t min_lists)
+{
+	g_probe_patience_min = min_lists;
+}
+
+/* Lists a scan with adaptive probing reads before it may stop. */
+static uint32_t
+probe_patience_floor(uint32_t nprobe)
+{
+	if (g_probe_patience_min > 0)
+		return (uint32_t)g_probe_patience_min;
+
+	uint32_t floor_lists = nprobe / PRISM_PROBE_PATIENCE_AUTO_DIV;
+
+	return floor_lists < PRISM_PROBE_PATIENCE_FLOOR
+				   ? PRISM_PROBE_PATIENCE_FLOOR
+				   : floor_lists;
+}
+
+/* Progress of one query's posting scan across its routing stages. */
+typedef struct ProbeProgress
+{
+	bool	 adaptive;
+	uint32_t patience_floor;
+	uint32_t scanned;	   /* lists scanned so far */
+	uint32_t last_improve; /* rank of the last list that improved the top-k */
+	bool	 stopped;	   /* patience ran out */
+} ProbeProgress;
+
+/* Lists the scan reads ahead of the one it is scoring, and the pages it
+ * assumes a list's run holds before it has measured any. */
+#define PRISM_READAHEAD_LISTS		  64
+#define PRISM_READAHEAD_RUN_PAGES	  8
+#define PRISM_READAHEAD_MAX_RUN_PAGES 64
+
+static inline uint32_t
+visited_slot(const PrismQueryState *qs, BlockNumber head)
+{
+	return (uint32_t)(((uint64_t)head * UINT64_C(0x9E3779B97F4A7C15)) >> 32) &
+		   qs->visited_mask;
+}
+
+static inline bool
+probe_visited(const PrismQueryState *qs, BlockNumber head)
+{
+	if (qs->visited_count == 0)
+		return false;
+
+	for (uint32_t i = visited_slot(qs, head);; i = (i + 1) & qs->visited_mask)
+	{
+		if (qs->visited[i] == head)
+			return true;
+		if (qs->visited[i] == InvalidBlockNumber)
+			return false;
+	}
+}
+
+/* Index the heads scanned so far, so that the next stage skips them. */
+static void
+probe_visited_rebuild(PrismQueryState *qs, uint32_t nscanned)
+{
+	if (qs->visited == NULL)
+	{
+		uint32_t slots = 16;
+
+		while (slots < 2 * qs->max_nprobe)
+			slots *= 2;
+
+		VsMemCtx caller_ctx = vs_memctx_switch(qs->memctx);
+
+		qs->visited		 = vs_alloc(slots * sizeof(BlockNumber));
+		qs->visited_mask = slots - 1;
+		vs_memctx_switch(caller_ctx);
+	}
+
+	memset(qs->visited, 0xFF, ((size_t)qs->visited_mask + 1) * sizeof(BlockNumber));
+	for (uint32_t s = 0; s < nscanned; s++)
+	{
+		uint32_t i = visited_slot(qs, qs->scanned_heads[s]);
+
+		while (qs->visited[i] != InvalidBlockNumber)
+			i = (i + 1) & qs->visited_mask;
+		qs->visited[i] = qs->scanned_heads[s];
+	}
+	qs->visited_count = nscanned;
+}
+
+/*
+ * Scan routed posting lists into topk until `scan_limit` lists have been
+ * scanned in total, the routed set runs out, or patience does. Lists an
+ * earlier stage scanned are skipped.
+ */
 static void
 scan_clusters(
 		PrismQueryState			  *qs,
@@ -344,6 +468,7 @@ scan_clusters(
 		uint32_t				   scan_limit,
 		VsDistanceMode			   mode,
 		VsTopK					  *topk,
+		ProbeProgress			  *progress,
 		PrismQueryStats			  *stats)
 {
 	const PrismIndexBase *idx = qs->index;
@@ -364,7 +489,7 @@ scan_clusters(
 	{
 		BlockNumber head = beam_results[j].posting_head;
 
-		if (head == InvalidBlockNumber)
+		if (head == InvalidBlockNumber || probe_visited(qs, head))
 			continue;
 		vs_storage_prefetch(qs->pscan.storage, head);
 		/* A spilled list's reference pages follow its head in the bulk-built
@@ -383,8 +508,7 @@ scan_clusters(
 	 * candidate recovers the true order. Only the best `scan_limit`
 	 * clusters are then scanned.
 	 */
-	const uint32_t *order  = NULL;
-	uint32_t		n_scan = n_results;
+	const uint32_t *order = NULL;
 
 	if (n_results > scan_limit)
 	{
@@ -426,9 +550,10 @@ scan_clusters(
 		{
 			qs->probe_order[j] = j;
 			qs->probe_dists[j] = FLT_MAX;
+			qs->probe_next[j]  = InvalidBlockNumber;
 
 			BlockNumber ph = beam_results[j].posting_head;
-			if (ph == InvalidBlockNumber)
+			if (ph == InvalidBlockNumber || probe_visited(qs, ph))
 				continue;
 
 			if (qs->pscan.spilled)
@@ -454,33 +579,68 @@ scan_clusters(
 			if (pt_cent != NULL)
 				qs->probe_dists[j] =
 						vs_l2_distance_squared(qs->pt_query, pt_cent, dim);
+			qs->probe_next[j] = prism_posting_scan_next_blkno(&qs->pscan);
 			prism_posting_scan_end_cluster(&qs->pscan);
 		}
 
 		g_probe_sort_dists = qs->probe_dists;
 		qsort(qs->probe_order, n_results, sizeof(uint32_t), cmp_probe_order);
 
-		order  = qs->probe_order;
-		n_scan = scan_limit;
+		order = qs->probe_order;
 	}
 
 	uint32_t total_pages   = 0;
 	uint32_t total_skipped = 0;
 	uint32_t total_entries = 0;
-	uint32_t scanned	   = 0;
 
-	for (uint32_t r = 0; r < n_scan; r++)
+	/*
+	 * Read-ahead. The bulk build writes a list's continuation pages as one
+	 * run, apart from its head, and the re-rank above noted where each run
+	 * starts. Advising the kernel of the runs of the next few lists lets
+	 * their reads overlap with scoring instead of each page stalling the
+	 * scan in turn. A run's length is not known ahead of reading it, so it
+	 * is taken from the lists scanned so far.
+	 */
+	uint32_t ahead		= 0; /* next position in order[] to read ahead */
+	uint32_t run_pages	= PRISM_READAHEAD_RUN_PAGES;
+	uint32_t run_lists	= 0;
+	uint32_t run_total	= 0;
+
+	for (uint32_t r = 0; r < n_results && progress->scanned < scan_limit; r++)
 	{
 		uint32_t	j  = order ? order[r] : r;
 		BlockNumber ph = beam_results[j].posting_head;
-		if (ph == InvalidBlockNumber)
+
+		if (order != NULL)
+		{
+			uint32_t budget = scan_limit - progress->scanned;
+			uint32_t until	= r + (budget < PRISM_READAHEAD_LISTS
+										   ? budget
+										   : PRISM_READAHEAD_LISTS);
+
+			if (until > n_results)
+				until = n_results;
+			if (ahead < r)
+				ahead = r;
+			for (; ahead < until; ahead++)
+			{
+				uint32_t a = order[ahead];
+
+				if (!probe_visited(qs, beam_results[a].posting_head))
+					vs_storage_prefetch_range(
+							qs->pscan.storage, qs->probe_next[a], run_pages);
+			}
+		}
+
+		if (ph == InvalidBlockNumber || probe_visited(qs, ph))
 			continue;
 
 		/* Diagnostic: stamp candidates inserted while scanning this cluster
-		 * with its scan rank r (the position in the exact-re-ranked probe
+		 * with its scan rank (the position in the exact-re-ranked probe
 		 * order, not the beam index j), so the deepest contributing rank
 		 * measures how many probed clusters the query actually needed. */
-		topk->cur_src = r;
+		uint32_t rank = progress->scanned;
+		topk->cur_src = rank;
 
 		if (order != NULL && j < qs->probe_refs_cap)
 			prism_posting_scan_begin_cluster_at(
@@ -501,22 +661,49 @@ scan_clusters(
 		vs_rabitq_init_query_state(
 				&qs->cluster_qs, qs->pt_query, pt_cent, dim, mode);
 
+		Distance threshold_before = vs_topk_threshold(topk);
+
 		prism_posting_scan_cluster(&qs->pscan, topk);
 		total_pages += qs->pscan.pages_read;
 		total_skipped += qs->pscan.pages_skipped;
 		total_entries += qs->pscan.entries_scanned;
 		prism_posting_scan_end_cluster(&qs->pscan);
-		scanned++;
+		qs->scanned_heads[progress->scanned++] = ph;
+
+		/* Size the next runs a quarter over the mean seen so far. */
+		run_lists++;
+		run_total += qs->pscan.pages_read > 0 ? qs->pscan.pages_read - 1 : 0;
+		run_pages = (run_total + run_total / 4) / run_lists + 1;
+		if (run_pages > PRISM_READAHEAD_MAX_RUN_PAGES)
+			run_pages = PRISM_READAHEAD_MAX_RUN_PAGES;
+
+		if (!progress->adaptive)
+			continue;
+
+		if (vs_topk_threshold(topk) < threshold_before)
+			progress->last_improve = rank;
+		else
+		{
+			double patience = g_probe_patience * (double)progress->last_improve;
+
+			if (patience < (double)progress->patience_floor)
+				patience = (double)progress->patience_floor;
+			if ((double)(rank - progress->last_improve) > patience)
+			{
+				progress->stopped = true;
+				break;
+			}
+		}
 	}
 
 	qs->pscan.storage = NULL;
 
 	if (stats != NULL)
 	{
-		stats->clusters_scanned		   = scanned;
-		stats->posting_pages_read	   = total_pages;
-		stats->posting_pages_skipped   = total_skipped;
-		stats->posting_entries_scanned = total_entries;
+		stats->clusters_scanned = progress->scanned;
+		stats->posting_pages_read += total_pages;
+		stats->posting_pages_skipped += total_skipped;
+		stats->posting_entries_scanned += total_entries;
 	}
 }
 
@@ -686,42 +873,97 @@ prism_query_execute(
 	 */
 	qs->topk.keep_ties = collect_ties;
 
-	/* Probe expansion: route extra leaf candidates so phase A of
-	 * scan_clusters can pick the best `nprobe` by exact centroid
-	 * distance. n_route == nprobe (expand == 1, no expansion) keeps
-	 * the classic single-phase behavior. Skipped entirely when the
-	 * centroid pages are exact (float/half): the beam distances are
-	 * already exact, so there is no ordering noise to correct. */
-	uint32_t n_route = prism_query_routed_clusters(
-			nprobe, qs->max_nprobe, qs->index->centroid_format);
+	if (stats != NULL)
+	{
+		stats->posting_pages_read	   = 0;
+		stats->posting_pages_skipped   = 0;
+		stats->posting_entries_scanned = 0;
+	}
 
-	uint64_t t0 = prism_query_now_ns();
-
-	PrismCentroidSearchStats beam_stats = {0};
-	uint32_t				 ncentroids =
-			prism_query_route(qs, query, n_route, mode, &beam_stats);
-
-	/* prism_query_route already normalized the query into qs->query_buf (for
-	 * cosine) via prepare_query; reuse it for the rerank below instead of
-	 * re-normalizing (a redundant O(dim) memcpy+norm+scale per query). For
-	 * non-cosine metrics prepare_query is a no-op and returns the raw query.
-	 */
-	const float *qvec = (qs->index->metric == DISTANCE_COSINE) ? qs->query_buf
-															   : query;
-
-	uint64_t t1 = prism_query_now_ns();
+	ProbeProgress progress = {
+			.adaptive		= g_probe_patience > 0.0,
+			.patience_floor = probe_patience_floor(nprobe),
+	};
 
 	/*
-	 * The probed heads are chosen and their centroid pages released, but none
-	 * of the lists has been opened yet. A concurrent split can replace and
-	 * retire a head in this window, which is why the old chain stays readable
-	 * until no snapshot can reach it; an isolation test pauses here to hold a
-	 * head across exactly that.
+	 * Adaptive probing routes in stages, doubling the routed set while
+	 * patience holds, so a query that stops early does not pay to route and
+	 * rank its whole nprobe budget. No stop is possible before the floor,
+	 * which makes twice the floor the smallest stage worth routing.
 	 */
-	VS_INJECTION_POINT("prism-scan-routed");
+	uint32_t stage = nprobe;
 
-	scan_clusters(
-			qs, qs->beam_results, ncentroids, nprobe, mode, &qs->topk, stats);
+	if (progress.adaptive && 2 * progress.patience_floor < nprobe)
+		stage = 2 * progress.patience_floor;
+
+	qs->visited_count					= 0;
+	PrismCentroidSearchStats beam_stats = {0};
+	uint64_t				 route_ns	= 0;
+	uint64_t				 scan_ns	= 0;
+	const float				*qvec		= query;
+
+	for (;;)
+	{
+		/* Probe expansion: route extra leaf candidates so phase A of
+		 * scan_clusters can pick the best `stage` by exact centroid
+		 * distance. n_route == stage (expand == 1, no expansion) keeps
+		 * the classic single-phase behavior. Skipped entirely when the
+		 * centroid pages are exact (float/half): the beam distances are
+		 * already exact, so there is no ordering noise to correct. */
+		uint32_t n_route = prism_query_routed_clusters(
+				stage, qs->max_nprobe, qs->index->centroid_format);
+
+		uint64_t t0 = prism_query_now_ns();
+
+		PrismCentroidSearchStats stage_stats = {0};
+		uint32_t				 ncentroids =
+				prism_query_route(qs, query, n_route, mode, &stage_stats);
+
+		beam_stats.pages_read += stage_stats.pages_read;
+		beam_stats.rotation_ns += stage_stats.rotation_ns;
+
+		/* prism_query_route already normalized the query into qs->query_buf
+		 * (for cosine) via prepare_query; reuse it for the rerank below
+		 * instead of re-normalizing (a redundant O(dim) memcpy+norm+scale
+		 * per query). For non-cosine metrics prepare_query is a no-op and
+		 * returns the raw query. */
+		if (qs->index->metric == DISTANCE_COSINE)
+			qvec = qs->query_buf;
+
+		uint64_t t1 = prism_query_now_ns();
+
+		/*
+		 * The probed heads are chosen and their centroid pages released, but
+		 * none of the lists has been opened yet. A concurrent split can
+		 * replace and retire a head in this window, which is why the old
+		 * chain stays readable until no snapshot can reach it; an isolation
+		 * test pauses here to hold a head across exactly that.
+		 */
+		VS_INJECTION_POINT("prism-scan-routed");
+
+		scan_clusters(
+				qs,
+				qs->beam_results,
+				ncentroids,
+				stage,
+				mode,
+				&qs->topk,
+				&progress,
+				stats);
+
+		route_ns += t1 - t0;
+		scan_ns += prism_query_now_ns() - t1;
+
+		/* A stage that came up short has no more lists to offer: the beam
+		 * reaches fewer than it was asked for. */
+		if (progress.stopped || stage >= nprobe || progress.scanned < stage)
+			break;
+
+		stage = stage > nprobe / 2 ? nprobe : stage * 2;
+		probe_visited_rebuild(qs, progress.scanned);
+	}
+
+	uint64_t t2 = prism_query_now_ns();
 
 	/* Rerank-pool cap: the first `pool` candidates by approximate
 	 * distance are the most promising; see prism_query_set_rerank_pool.
@@ -750,7 +992,8 @@ prism_query_execute(
 
 	uint32_t ncands = extract_candidates(qs, pool);
 
-	uint64_t t2 = prism_query_now_ns();
+	scan_ns += prism_query_now_ns() - t2;
+	t2 = prism_query_now_ns();
 
 	/* Rerank with exact distances if enabled and storage supports it */
 	if (can_rerank && ncands > 0)
@@ -814,12 +1057,12 @@ prism_query_execute(
 	if (stats != NULL)
 	{
 		/* clusters_scanned is set by scan_clusters (actual count). */
-		stats->max_contrib_rank	   = max_rank;
-		stats->centroid_pages_read = beam_stats.pages_read;
-		stats->centroid_ns		   = t1 - t0;
-		stats->posting_ns		   = t2 - t1;
-		stats->rerank_ns		   = t3 - t2;
-		stats->rotation_ns		   = beam_stats.rotation_ns;
+		stats->max_contrib_rank		= max_rank;
+		stats->centroid_pages_read	= beam_stats.pages_read;
+		stats->centroid_ns			= route_ns;
+		stats->posting_ns			= scan_ns;
+		stats->rerank_ns			= t3 - t2;
+		stats->rotation_ns			= beam_stats.rotation_ns;
 	}
 
 	return qs->nresults;
