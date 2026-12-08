@@ -29,6 +29,8 @@
 #include <immintrin.h>
 
 #include "algo/simd_utils.h"
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #endif
 
@@ -743,6 +745,81 @@ fastscan_prune_group_avx512(
 	*threshold_p = threshold;
 }
 
+#elif defined(__aarch64__)
+
+/*
+ * NEON distance + prune for one full 32-vector group with no dead lanes.
+ * Four lower bounds at a time; a block none of which beats the threshold
+ * costs no per-vector work.
+ */
+static void
+fastscan_prune_group_neon(
+		PrismPostingScan	  *scan,
+		VsTopK				  *topk,
+		float				   lut_scale,
+		float				   lut_bias,
+		float				   sum_t,
+		float				   inv_sqrt_d,
+		float				   g_add,
+		float				   g_error,
+		const int32_t		  *accum,
+		const ItemPointerData *tids,
+		const float			  *f_add,
+		const float			  *f_rescale,
+		const float			  *f_error,
+		Distance			  *threshold_p)
+{
+	Distance		  threshold = *threshold_p;
+	const float32x4_t scale_v	= vdupq_n_f32(lut_scale);
+	const float32x4_t bias_v	= vdupq_n_f32(lut_bias);
+	const float32x4_t sum_t_v	= vdupq_n_f32(sum_t);
+	const float32x4_t inv_v		= vdupq_n_f32(inv_sqrt_d);
+	const float32x4_t g_add_v	= vdupq_n_f32(g_add);
+	const float32x4_t g_error_v = vdupq_n_f32(g_error);
+	const float32x4_t two_v		= vdupq_n_f32(2.0f);
+
+	for (uint32_t off = 0; off < VS_FASTSCAN_GROUP; off += 4)
+	{
+		float32x4_t ip = vfmaq_f32(
+				bias_v, vcvtq_f32_s32(vld1q_s32(accum + off)), scale_v);
+		float32x4_t dot =
+				vmulq_f32(vsubq_f32(vmulq_f32(two_v, ip), sum_t_v), inv_v);
+		float32x4_t est = vfmsq_f32(
+				vaddq_f32(vld1q_f32(f_add + off), g_add_v),
+				vmulq_f32(two_v, vld1q_f32(f_rescale + off)),
+				dot);
+		float32x4_t err = vmulq_f32(vld1q_f32(f_error + off), g_error_v);
+		uint32x4_t	keep =
+				vcltq_f32(vsubq_f32(est, err), vdupq_n_f32(threshold));
+
+		if (vmaxvq_u32(keep) == 0)
+		{
+			scan->entries_pruned += 4;
+			continue;
+		}
+
+		float est_buf[4];
+		float err_buf[4];
+
+		vst1q_f32(est_buf, est);
+		vst1q_f32(err_buf, err);
+		for (uint32_t i = 0; i < 4; i++)
+		{
+			if (est_buf[i] - err_buf[i] >= threshold)
+			{
+				scan->entries_pruned++;
+				continue;
+			}
+
+			uint64_t id = prism_posting_encode_tid(&tids[off + i]);
+			vs_topk_insert(topk, est_buf[i], err_buf[i], id);
+			threshold = vs_topk_threshold(topk);
+		}
+	}
+
+	*threshold_p = threshold;
+}
+
 #endif
 #endif
 
@@ -923,13 +1000,32 @@ fastscan_score_group(PrismPostingScan *scan, FastscanPageCtx *ctx)
 				&ctx->threshold);
 		return;
 	}
+#elif defined(__aarch64__)
+	if (vs_likely(g_count == VS_FASTSCAN_GROUP && tombstone_mask == 0))
+	{
+		fastscan_prune_group_neon(
+				scan,
+				ctx->topk,
+				ctx->lut_scale,
+				ctx->lut_bias,
+				ctx->sum_t,
+				ctx->inv_sqrt_d,
+				ctx->g_add,
+				ctx->g_error,
+				accum,
+				tids,
+				f_add,
+				f_rescale,
+				f_error,
+				&ctx->threshold);
+		return;
+	}
 #endif
 #endif
 
-	/* Scalar fallback for partial groups (and non-AVX512 CPUs,
-	 * NEON included): no masked-compare primitive to fold the
-	 * exclusion into, so a dead lane is skipped explicitly, the
-	 * same as a DELETED AoS entry. */
+	/* Scalar fallback for partial groups, groups with dead lanes on NEON
+	 * and CPUs with neither: a dead lane is skipped explicitly, the same
+	 * as a DELETED AoS entry. */
 	Distance threshold = ctx->threshold;
 	for (uint32_t v = 0; v < g_count; v++)
 	{

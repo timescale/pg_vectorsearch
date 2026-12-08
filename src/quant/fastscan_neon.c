@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "core/platform.h"
 #include "quant/fastscan.h"
 
 /* Accumulate one VQTBL1 result into even/odd byte accumulators.
@@ -104,7 +105,14 @@ vs_fastscan_accumulate_neon(
 
 #undef ACCUM_RES
 
-/* Build the 8-bit table, one subquantizer's 16 entries per step. */
+/* Fraction bits the table is built with before rounding to 8 bits. */
+#define LUT_FRAC_BITS 7
+
+/*
+ * Build the 8-bit table, one subquantizer's 16 entries per step. The four
+ * scaled query values go to fixed point, and the entries are their subset
+ * sums in 16-bit lanes.
+ */
 void
 vs_fastscan_build_lut_neon(
 		const float *transformed,
@@ -116,25 +124,34 @@ vs_fastscan_build_lut_neon(
 	uint32_t nsq	   = VS_FASTSCAN_NSQ(dim);
 	uint32_t nsq_pairs = VS_FASTSCAN_NSQ_PAIRS(dim);
 
-	const float32x4_t zero = vdupq_n_f32(0.0f);
-	float			  delta;
+	float delta;
 
-	if (dim % 4 == 0)
+	if (dim % 16 == 0)
 	{
-		/* The step spans the widest subquantizer, the bias sums their
-		 * minimums; see vs_fastscan_lut_scale. */
-		float32x4_t neg	  = zero;
-		float		range = 0.0f;
+		/* As vs_fastscan_lut_scale, four subquantizers at a time. */
+		float32x4_t neg	  = vdupq_n_f32(0.0f);
+		float32x4_t width = vdupq_n_f32(0.0f);
 
-		for (Dimension d = 0; d < dim; d += 4)
+		for (Dimension d = 0; d < dim; d += 16)
 		{
-			float32x4_t v	  = vld1q_f32(transformed + d);
-			float		width = vaddvq_f32(vabsq_f32(v));
+			float32x4x4_t v = vld4q_f32(transformed + d);
 
-			neg = vaddq_f32(neg, vminq_f32(v, zero));
-			if (width > range)
-				range = width;
+			neg = vaddq_f32(
+					neg,
+					vaddq_f32(vaddq_f32(vminq_f32(v.val[0], vdupq_n_f32(0)),
+										vminq_f32(v.val[1], vdupq_n_f32(0))),
+							  vaddq_f32(vminq_f32(v.val[2], vdupq_n_f32(0)),
+										vminq_f32(v.val[3], vdupq_n_f32(0)))));
+			width = vmaxq_f32(
+					width,
+					vaddq_f32(vaddq_f32(vabsq_f32(v.val[0]),
+										vabsq_f32(v.val[1])),
+							  vaddq_f32(vabsq_f32(v.val[2]),
+										vabsq_f32(v.val[3]))));
 		}
+
+		float range = vmaxvq_f32(width);
+
 		if (range < VS_FASTSCAN_MIN_RANGE)
 			range = VS_FASTSCAN_MIN_RANGE;
 		*bias_out = vaddvq_f32(neg);
@@ -148,43 +165,61 @@ vs_fastscan_build_lut_neon(
 
 	memset(lut_out, 0, nsq_pairs * 2 * 16);
 
+	/* Lanes of the low eight entries that include dimension 0, 1 and 2,
+	 * as byte indexes into the four 16-bit values; 0xFF reads as zero. */
+	static const uint8_t pick0[16] = {
+			0xFF, 0xFF, 0, 1, 0xFF, 0xFF, 0, 1,
+			0xFF, 0xFF, 0, 1, 0xFF, 0xFF, 0, 1};
+	static const uint8_t pick1[16] = {
+			0xFF, 0xFF, 0xFF, 0xFF, 2, 3, 2, 3,
+			0xFF, 0xFF, 0xFF, 0xFF, 2, 3, 2, 3};
+	static const uint8_t pick2[16] = {
+			0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+			4,	  5,	4,	  5,	4,	  5,	4,	  5};
+	static const uint8_t pick3[16] = {
+			6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7};
+
+	const uint8x16_t idx0 = vld1q_u8(pick0);
+	const uint8x16_t idx1 = vld1q_u8(pick1);
+	const uint8x16_t idx2 = vld1q_u8(pick2);
+	const uint8x16_t idx3 = vld1q_u8(pick3);
+	const int16x4_t	 zero = vdup_n_s16(0);
+	const int16_t	 half = 1 << (LUT_FRAC_BITS - 1);
+
 	for (uint32_t sq = 0; sq < nsq; sq++)
 	{
-		Dimension base = sq * 4;
-		float	  tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-		const float *q = transformed + base;
+		Dimension	 base	 = sq * 4;
+		float		 tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+		const float *q		 = transformed + base;
 
-		if (base + 4 > dim)
+		if (vs_unlikely(base + 4 > dim))
 		{
 			memcpy(tail, q, (dim - base) * sizeof(float));
 			q = tail;
 		}
 
-		float32x4_t s = vmulq_n_f32(vld1q_f32(q), inv_delta);
-		float s0 = vgetq_lane_f32(s, 0);
-		float s1 = vgetq_lane_f32(s, 1);
-		float s2 = vgetq_lane_f32(s, 2);
-		float s3 = vgetq_lane_f32(s, 3);
+		int16x4_t s = vmovn_s32(vcvtq_n_s32_f32(
+				vmulq_n_f32(vld1q_f32(q), inv_delta), LUT_FRAC_BITS));
 
-		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
-		float f0 = 0.5f - vaddvq_f32(vminq_f32(s, zero));
+		/* Shift the subquantizer's smallest entry to zero; half rounds. */
+		int16_t	   f0 = half - vaddv_s16(vmin_s16(s, zero));
+		uint8x16_t sb = vreinterpretq_u8_s16(vcombine_s16(s, zero));
 
-		const float lowf[4] = {0.0f, s0, s1, s0 + s1};
-		float32x4_t low = vld1q_f32(lowf);
-
-		uint32x4_t e0 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0), low));
-		uint32x4_t e1 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + s2), low));
-		uint32x4_t e2 = vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + s3), low));
-		uint32x4_t e3 =
-				vcvtq_u32_f32(vaddq_f32(vdupq_n_f32(f0 + (s2 + s3)), low));
-
-		uint16x8_t lo16 = vcombine_u16(vqmovn_u32(e0), vqmovn_u32(e1));
-		uint16x8_t hi16 = vcombine_u16(vqmovn_u32(e2), vqmovn_u32(e3));
+		int16x8_t lo = vaddq_s16(
+				vaddq_s16(vreinterpretq_s16_u8(vqtbl1q_u8(sb, idx0)),
+						  vreinterpretq_s16_u8(vqtbl1q_u8(sb, idx1))),
+				vaddq_s16(vreinterpretq_s16_u8(vqtbl1q_u8(sb, idx2)),
+						  vdupq_n_s16(f0)));
+		int16x8_t hi =
+				vaddq_s16(lo, vreinterpretq_s16_u8(vqtbl1q_u8(sb, idx3)));
 
 		vst1q_u8(lut_out + sq * 16,
-				 vcombine_u8(vqmovn_u16(lo16), vqmovn_u16(hi16)));
+				 vcombine_u8(vqshrun_n_s16(lo, LUT_FRAC_BITS),
+							 vqshrun_n_s16(hi, LUT_FRAC_BITS)));
 	}
 }
+
+#undef LUT_FRAC_BITS
 
 /* ----------------------------------------------------------------
  * NEON high-accuracy accumulate (uint16 LUT → int32 output)
