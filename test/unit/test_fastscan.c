@@ -167,9 +167,9 @@ reference_binary_ip(
  * LUT construction tests
  * ---------------------------------------------------------------- */
 
-TEST(lut_entry_zero_is_bias)
+TEST(lut_smallest_entry_is_zero)
 {
-	/* Code 0 selects nothing, so LUT[0] should encode 0 (+ bias) */
+	/* Each subquantizer is stored relative to its own smallest entry */
 	uint32_t dim = 32;
 	float	 transformed[32];
 	fill_random_floats(transformed, dim, 42);
@@ -178,10 +178,15 @@ TEST(lut_entry_zero_is_bias)
 	float	scale, bias;
 	vs_fastscan_build_lut(transformed, dim, lut, &scale, &bias);
 
-	/* Every sq's entry 0 should be the same (all encode bias) */
 	uint32_t nsq = VS_FASTSCAN_NSQ(dim);
 	for (uint32_t sq = 0; sq < nsq; sq++)
-		ASSERT_EQ(lut[sq * 16], lut[0], "entry 0 same for all sq");
+	{
+		uint8_t lo = UINT8_MAX;
+		for (uint32_t code = 0; code < 16; code++)
+			if (lut[sq * 16 + code] < lo)
+				lo = lut[sq * 16 + code];
+		ASSERT_EQ(lo, 0, "smallest entry of a sq is 0");
+	}
 }
 
 TEST(lut_entries_ordered)
@@ -214,6 +219,7 @@ TEST(lut_roundtrip_accuracy)
 
 	uint32_t nsq	 = VS_FASTSCAN_NSQ(dim);
 	float	 max_err = 0;
+	float	 bias_sum = 0;
 	for (uint32_t sq = 0; sq < nsq; sq++)
 	{
 		uint32_t base = sq * VS_FASTSCAN_SQ_DIM;
@@ -228,14 +234,18 @@ TEST(lut_roundtrip_accuracy)
 			ref_lut[j]	 = ref_lut[j - LOWBIT(j)] + val;
 		}
 
+		float sq_min = 0.0f;
+		for (uint32_t code = 0; code < 16; code++)
+			if (ref_lut[code] < sq_min)
+				sq_min = ref_lut[code];
+		bias_sum += sq_min;
+
 		for (uint32_t code = 0; code < 16; code++)
 		{
 			float true_sum = ref_lut[code];
 
-			/* De-quantized LUT entry.
-			 * bias = vl * nsq, so per-sq bias is bias / nsq. */
-			float approx = (float)lut[sq * 16 + code] * scale +
-						   bias / (float)nsq;
+			/* De-quantized LUT entry, relative to the sq's minimum */
+			float approx = (float)lut[sq * 16 + code] * scale + sq_min;
 			float err = fabsf(approx - true_sum);
 			if (err > max_err)
 				max_err = err;
@@ -244,6 +254,7 @@ TEST(lut_roundtrip_accuracy)
 
 	/* Error should be within one quantization step */
 	ASSERT_TRUE(max_err < scale * 1.5f, "LUT error within 1.5 steps");
+	ASSERT_TRUE(fabsf(bias - bias_sum) < 1e-4f, "bias sums the sq minimums");
 }
 
 /* ----------------------------------------------------------------

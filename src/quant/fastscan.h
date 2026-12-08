@@ -56,6 +56,10 @@
 #define VS_FASTSCAN_LUT_BYTES(dim) \
 	((uint32_t)VS_FASTSCAN_NSQ_PAIRS(dim) * 2 * 16)
 
+/* Step of the 8-bit table for this query; *bias_out gets its bias. */
+float
+vs_fastscan_lut_scale(const float *transformed, Dimension dim, float *bias_out);
+
 /*
  * Build a uint8 lookup table per subquantizer from the
  * transformed query vector.

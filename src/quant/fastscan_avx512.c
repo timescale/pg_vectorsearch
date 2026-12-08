@@ -26,6 +26,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include <immintrin.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -346,39 +347,9 @@ vs_fastscan_build_lut_avx512(
 	uint32_t nsq	   = VS_FASTSCAN_NSQ(dim);
 	uint32_t nsq_pairs = VS_FASTSCAN_NSQ_PAIRS(dim);
 
-	/* Vectorized min/max: split positive/negative and sum */
-	__m512 pos_sum = _mm512_setzero_ps();
-	__m512 neg_sum = _mm512_setzero_ps();
-	__m512 zero	   = _mm512_setzero_ps();
-
-	uint32_t d = 0;
-	for (; d + 16 <= dim; d += 16)
-	{
-		__m512 v = _mm512_loadu_ps(transformed + d);
-		pos_sum	 = _mm512_add_ps(pos_sum, _mm512_max_ps(v, zero));
-		neg_sum	 = _mm512_add_ps(neg_sum, _mm512_min_ps(v, zero));
-	}
-	float global_max = _mm512_reduce_add_ps(pos_sum);
-	float global_min = _mm512_reduce_add_ps(neg_sum);
-	for (; d < dim; d++)
-	{
-		if (transformed[d] > 0)
-			global_max += transformed[d];
-		else
-			global_min += transformed[d];
-	}
-
-	float range = global_max - global_min;
-	if (range < VS_FASTSCAN_MIN_RANGE)
-		range = VS_FASTSCAN_MIN_RANGE;
-
-	float delta		= range / (float)UINT8_MAX;
+	float delta		= vs_fastscan_lut_scale(transformed, dim, bias_out);
 	float inv_delta = 1.0f / delta;
 	*delta_out		= delta;
-	*bias_out		= global_min * (float)nsq;
-
-	/* +0.5f for round-half-up via truncation (matches scalar) */
-	float bias_scaled = -global_min * inv_delta + 0.5f;
 
 	memset(lut_out, 0, nsq_pairs * 2 * 16);
 
@@ -399,7 +370,9 @@ vs_fastscan_build_lut_avx512(
 		float p01 = s0 + s1;
 		float p23 = s2 + s3;
 
-		float f0  = bias_scaled;
+		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
+		float f0 = 0.5f - (fminf(s0, 0.0f) + fminf(s1, 0.0f) +
+						   fminf(s2, 0.0f) + fminf(s3, 0.0f));
 		float f4  = f0 + s2;
 		float f8  = f0 + s3;
 		float f12 = f0 + p23;

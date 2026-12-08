@@ -73,6 +73,42 @@ static const int kPerm0[16] = {
  * LUT construction
  * ---------------------------------------------------------------- */
 
+/*
+ * Scale of the 8-bit table. Every subquantizer's entries are stored relative
+ * to its own smallest one, so the step only has to span the widest
+ * subquantizer, not the whole inner product. Returns the step and sets
+ * *bias_out to the sum of the per-subquantizer minimums.
+ */
+float
+vs_fastscan_lut_scale(const float *transformed, Dimension dim, float *bias_out)
+{
+	float bias	= 0.0f;
+	float range = 0.0f;
+
+	for (Dimension base = 0; base < dim; base += 4)
+	{
+		float sq_min = 0.0f;
+		float sq_max = 0.0f;
+
+		for (Dimension d = base; d < base + 4 && d < dim; d++)
+		{
+			if (transformed[d] > 0)
+				sq_max += transformed[d];
+			else
+				sq_min += transformed[d];
+		}
+		bias += sq_min;
+		if (sq_max - sq_min > range)
+			range = sq_max - sq_min;
+	}
+
+	if (range < VS_FASTSCAN_MIN_RANGE)
+		range = VS_FASTSCAN_MIN_RANGE;
+
+	*bias_out = bias;
+	return range / (float)UINT8_MAX;
+}
+
 static void
 fastscan_build_lut_scalar(
 		const float *transformed,
@@ -84,33 +120,9 @@ fastscan_build_lut_scalar(
 	uint32_t nsq	   = VS_FASTSCAN_NSQ(dim);
 	uint32_t nsq_pairs = VS_FASTSCAN_NSQ_PAIRS(dim);
 
-	/* Compute global min/max analytically from transformed values.
-	 * Min LUT entry per sq = min(0, sum of negative values).
-	 * Max LUT entry per sq = max(0, sum of positive values).
-	 * Global min = sum of all sq mins. Global max = sum of all sq maxes. */
-	float global_min = 0.0f;
-	float global_max = 0.0f;
-	for (Dimension d = 0; d < dim; d++)
-	{
-		if (transformed[d] > 0)
-			global_max += transformed[d];
-		else
-			global_min += transformed[d];
-	}
-
-	float range = global_max - global_min;
-	if (range < VS_FASTSCAN_MIN_RANGE)
-		range = VS_FASTSCAN_MIN_RANGE;
-
-	float delta		= range / (float)UINT8_MAX;
+	float delta		= vs_fastscan_lut_scale(transformed, dim, bias_out);
 	float inv_delta = 1.0f / delta;
 	*delta_out		= delta;
-	*bias_out		= global_min * (float)nsq;
-
-	/* Build uint8 LUT directly (no intermediate float buffer).
-	 * Pre-scale the bias and query values so each entry is just
-	 * additions + truncation to uint8. */
-	float bias_scaled = -global_min * inv_delta + 0.5f;
 
 	memset(lut_out, 0, nsq_pairs * 2 * 16);
 
@@ -131,7 +143,9 @@ fastscan_build_lut_scalar(
 		float p01 = s0 + s1;
 		float p23 = s2 + s3;
 
-		float f0  = bias_scaled;
+		/* Shift the subquantizer's smallest entry to zero; the 0.5 rounds. */
+		float f0 = 0.5f - (fminf(s0, 0.0f) + fminf(s1, 0.0f) +
+						   fminf(s2, 0.0f) + fminf(s3, 0.0f));
 		float f4  = f0 + s2;
 		float f8  = f0 + s3;
 		float f12 = f0 + p23;
