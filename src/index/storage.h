@@ -72,6 +72,14 @@ typedef struct VsStorageOps
 	void (*prefetch_range)(
 			VsStorage *self, BlockNumber blkno, uint32_t nblocks);
 
+	/*
+	 * Hint that blkno will be read within the next few pages, so that an
+	 * implementation that knows where the page is in memory can start
+	 * pulling it toward the CPU. Never does I/O. NULL = unsupported;
+	 * callers reach it through vs_storage_touch().
+	 */
+	void (*touch)(VsStorage *self, BlockNumber blkno);
+
 	/* Write path (durability/WAL is internal to implementation) */
 	Page (*write_page)(VsStorage *self, BlockNumber blkno);
 	Page (*new_page)(VsStorage *self, BlockNumber *blkno_out);
@@ -164,6 +172,13 @@ vs_storage_prefetch_range(VsStorage *s, BlockNumber blkno, uint32_t nblocks)
 	if (s != NULL && s->ops->prefetch_range != NULL &&
 		blkno != InvalidBlockNumber && nblocks > 0)
 		s->ops->prefetch_range(s, blkno, nblocks);
+}
+
+static inline void
+vs_storage_touch(VsStorage *s, BlockNumber blkno)
+{
+	if (s != NULL && s->ops->touch != NULL && blkno != InvalidBlockNumber)
+		s->ops->touch(s, blkno);
 }
 
 static inline Page

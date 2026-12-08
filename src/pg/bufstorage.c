@@ -216,6 +216,34 @@ pg_prefetch_page(VsStorage *self, BlockNumber blkno)
 }
 
 /*
+ * Start loading a page into the CPU cache if the recent-buffers cache
+ * remembers where it sat in shared buffers. The buffer is not pinned, so
+ * the memory may by now hold another page; the read that follows checks.
+ */
+static void
+pg_touch_page(VsStorage *self, BlockNumber blkno)
+{
+	VsPgStorage *s = PG_STORAGE(self);
+
+	if (g_bufcache == NULL || blkno >= g_bufcache_len ||
+		!RelFileLocatorEquals(g_bufcache_locator, s->index->rd_locator))
+		return;
+
+	Buffer buf = g_bufcache[blkno];
+
+	if (buf <= 0 || buf > NBuffers)
+		return;
+
+	const char *page = (const char *)BufferGetBlock(buf);
+
+	/* The header, the first of the content and the opaque area at the
+	 * end; more than that costs more than it saves. */
+	__builtin_prefetch(page, 0, 3);
+	__builtin_prefetch(page + 64, 0, 3);
+	__builtin_prefetch(page + BLCKSZ - 64, 0, 3);
+}
+
+/*
  * Prefetch a run of consecutive index pages with one request, so that the
  * kernel reads a posting list's continuation pages in one piece while the
  * scan is still busy with earlier lists. Unlike pg_prefetch_page this does
@@ -679,6 +707,7 @@ static const VsStorageOps pg_storage_ops = {
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
 		.prefetch_range = pg_prefetch_range,
+		.touch		  = pg_touch_page,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,
@@ -716,6 +745,7 @@ static const VsStorageOps pg_storage_readstream_ops = {
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
 		.prefetch_range = pg_prefetch_range,
+		.touch		  = pg_touch_page,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,
@@ -729,6 +759,7 @@ static const VsStorageOps pg_storage_inspect_ops = {
 		.release_page = pg_release_page,
 		.prefetch	  = pg_prefetch_page,
 		.prefetch_range = pg_prefetch_range,
+		.touch		  = pg_touch_page,
 		.write_page	  = pg_write_page,
 		.new_page	  = pg_new_page,
 		.commit_page  = pg_commit_page,

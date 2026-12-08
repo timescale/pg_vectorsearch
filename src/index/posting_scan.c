@@ -441,6 +441,8 @@ advance_page(PrismPostingScan *scan)
 	}
 	scan->cur_count = opaque->entry_count;
 	scan->pages_read++;
+	/* Scoring this page gives the next one time to arrive. */
+	vs_storage_touch(scan->storage, opaque->next_blkno);
 	return true;
 }
 

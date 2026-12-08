@@ -636,6 +636,23 @@ scan_clusters(
 		if (ph == InvalidBlockNumber || probe_visited(qs, ph))
 			continue;
 
+		/* Scanning this list gives the start of the next one time to
+		 * arrive from memory. */
+		if (r + 1 < n_results)
+		{
+			uint32_t n = order ? order[r + 1] : r + 1;
+
+			if (order != NULL && n < qs->probe_refs_cap && qs->pscan.spilled)
+				vs_storage_touch(qs->pscan.storage, qs->probe_entries[n]);
+			else
+			{
+				vs_storage_touch(
+						qs->pscan.storage, beam_results[n].posting_head);
+				if (order != NULL)
+					vs_storage_touch(qs->pscan.storage, qs->probe_next[n]);
+			}
+		}
+
 		/* Diagnostic: stamp candidates inserted while scanning this cluster
 		 * with its scan rank (the position in the exact-re-ranked probe
 		 * order, not the beam index j), so the deepest contributing rank
