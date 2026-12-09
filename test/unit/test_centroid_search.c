@@ -343,6 +343,22 @@ TEST(beam_search_rejects_corrupt_entry_count)
  * Edge cases
  * ---------------------------------------------------------------- */
 
+/* The scratch size is exact past 32 bits, so callers can reject a beam
+ * width whose buffers cannot be allocated. */
+TEST(scratch_buffer_bytes_does_not_wrap)
+{
+	const Dimension dim	 = 4;
+	const uint32_t	beam = 8 * 1000 * 1000;
+	uint64_t		half = prism_centroid_scratch_buffer_bytes(dim, beam / 2);
+	uint64_t		full = prism_centroid_scratch_buffer_bytes(dim, beam);
+
+	ASSERT_TRUE(full > UINT32_MAX, "size exceeds 32 bits");
+	ASSERT_TRUE(full == 2 * half, "size is linear in the beam width");
+	ASSERT_NULL(
+			prism_centroid_scratch_create(dim, beam),
+			"oversized scratch is refused");
+}
+
 TEST(beam_search_null_state)
 {
 	PrismCentroidResult results[1];

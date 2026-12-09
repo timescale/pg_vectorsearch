@@ -221,6 +221,38 @@ prism_scan_get_stats(IndexScanDesc scan)
  * beginscan
  * ---------------------------------------------------------------- */
 
+/* Headroom a scan routes beyond the requested nprobe. */
+static uint32_t
+nprobe_headroom(uint32_t nprobe)
+{
+	return Min(nprobe, 256) + 16;
+}
+
+/*
+ * Reject a probe count whose routing buffers exceed what one allocation
+ * can hold.
+ */
+static void
+check_nprobe_allocatable(Relation index, Dimension dim, uint32_t max_nprobe)
+{
+	if (prism_centroid_scratch_buffer_bytes(dim, max_nprobe) <= MaxAllocSize)
+		return;
+
+	uint64_t bytes_per_list = prism_centroid_scratch_buffer_bytes(dim, 1024) /
+							  1024;
+	uint32_t largest = (uint32_t)(MaxAllocSize / bytes_per_list);
+
+	ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("prism.nprobe is too large for index \"%s\"",
+					RelationGetRelationName(index)),
+			 errdetail(
+					 "Routing that many posting lists needs more memory "
+					 "than one scan can allocate."),
+			 errhint("Set prism.nprobe to %u or lower.",
+					 largest - nprobe_headroom(largest))));
+}
+
 IndexScanDesc
 prism_beginscan(Relation index, int nkeys, int norderbys)
 {
@@ -255,21 +287,18 @@ prism_beginscan(Relation index, int nkeys, int norderbys)
 	ss->query_vector_access = vec32_access(
 			prism_cache_type_info(index), ss->index_base.dim, scan_ctx);
 
-	/* Size the per-scan query buffers to the nprobe actually requested
-	 * (the GUC is set before the query runs) rather than the worst-case
-	 * ceiling: the centroid-search scratch alone is
-	 * O(max_nprobe * entries_per_page) candidates, several MB per query
-	 * at the ceiling but a few hundred KB at typical nprobe. Headroom
-	 * covers routing more leaf candidates than are scanned (bounded
-	 * probe expansion); requests beyond the sizing are clamped by
-	 * prism_query_execute exactly as they were against the old ceiling. */
+	/* Size the per-scan query buffers to the nprobe requested (the GUC is
+	 * set before the query runs), bounded only by the index's list count:
+	 * the centroid-search scratch alone is
+	 * O(max_nprobe * entries_per_page) candidates. Headroom covers routing
+	 * more leaf candidates than are scanned (bounded probe expansion);
+	 * requests beyond the sizing are clamped by prism_query_execute. */
 	uint32_t req_nprobe = prism_nprobe > 0 ? (uint32_t)prism_nprobe
 										   : prism_auto_nprobe(info.nlist);
-	uint32_t max_nprobe = req_nprobe + Min(req_nprobe, 256) + 16;
-	if (max_nprobe > 4096)
-		max_nprobe = 4096;
+	uint32_t max_nprobe = req_nprobe + nprobe_headroom(req_nprobe);
 	if (max_nprobe > info.nlist)
 		max_nprobe = info.nlist;
+	check_nprobe_allocatable(index, ss->index_base.dim, max_nprobe);
 	ss->max_nprobe = max_nprobe;
 
 	/* Always score through the fastscan path, which falls back to AoS per
