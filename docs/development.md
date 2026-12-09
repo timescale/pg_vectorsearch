@@ -278,6 +278,16 @@ This trains on a fixed-order sample and writes the same page formats as
 the parallel build. It uses the standalone in-memory posting sort.
 Omitting `--workers` retains automatic parallelism.
 
+The report includes the average time a query spends routing to posting
+lists. To measure routing apart from the posting scan, probe every list of
+an index with many small lists, which is what CI's `search-routing` suite
+runs:
+
+```bash
+./bin/vectorsearch bench search --posting-layout pages --workers 0 \
+    --dim 1024 --nlist 5000 --nprobe 5000 --centroid-fmt rabitq
+```
+
 `bench idset` times the id set the candidate extract deduplicates with,
 and reports the longest run of occupied slots, the most slots a lookup
 walks:

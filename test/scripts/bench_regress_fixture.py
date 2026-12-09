@@ -64,7 +64,8 @@ def vectorsearch(args):
             return {"drop": 1, "mixed": 1, "compare-error": 2}.get(scenario, 0)
         return 0
 
-    trace(f"{side} {suite}")
+    routing = "--nprobe" in args
+    trace(f"{side} {suite}{'-routing' if routing else ''}")
     if (side, scenario, suite) == ("base", "mixed", "idset"):
         return 4
     if (side, scenario, suite) == ("head", "missing-json", "idset"):
@@ -81,7 +82,12 @@ def vectorsearch(args):
         unit = "q/s"
     assert args[2].startswith("--json=")
     if args[1] == "search":
-        assert args[3:] == ["--posting-layout", "pages", "--workers", "0"]
+        paged = ["--posting-layout", "pages", "--workers", "0"]
+        assert args[3:7] == paged
+        assert args[7:] == ([
+            "--dim", "1024", "--nlist", "5000", "--nprobe", "5000",
+            "--centroid-fmt", "rabitq",
+        ] if routing else [])
     result = Path(args[2][len("--json="):])
     metrics = [{"name": name, "unit": unit, "value": 100} for name in names]
     result.write_text(json.dumps({"bench": suite, "metrics": metrics}))

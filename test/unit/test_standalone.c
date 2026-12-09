@@ -10,10 +10,12 @@
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
 
 #include "algo/distance.h"
 #include "algo/vecops.h"
 #include "core/memory.h"
+#include "core/platform.h"
 #include "index/posting_build.h"
 #include "index/posting_convert.h"
 #include "index/posting_page.h"
@@ -1409,6 +1411,68 @@ TEST(bindings_query)
 	ASSERT_TRUE(result_ids[0] < nvecs, "result ID in range");
 
 	vs_handle_destroy(handle);
+}
+
+static uint64_t
+test_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+/* The routing time of a query is measured, and is part of the query. */
+static void
+check_routing_time(VsTestResult *result, const char *posting_fmt)
+{
+	uint32_t dim = 32, nvecs = 1000;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	VsHandle *handle = vs_handle_create_from_array(
+			vecs,
+			nvecs,
+			dim,
+			10,
+			0,
+			"euclidean",
+			"rabitq",
+			posting_fmt,
+			0,
+			0,
+			0.0,
+			0.0,
+			false,
+			NULL,
+			0,
+			10,
+			5,
+			NULL);
+	ASSERT_NOT_NULL(handle, "create should succeed");
+	ASSERT_EQ(0, vs_handle_last_routing_ns(handle), "no query yet");
+	ASSERT_EQ(0, vs_handle_last_routing_ns(NULL), "no handle");
+
+	uint32_t result_ids[10];
+	uint64_t start = test_now_ns();
+	uint32_t count = vs_handle_query(
+			handle, vecs, 10, 5, "asymmetric", true, result_ids);
+	uint64_t elapsed = test_now_ns() - start;
+	uint64_t routing = vs_handle_last_routing_ns(handle);
+
+	ASSERT_EQ(10, count, "should return 10 results");
+	ASSERT_TRUE(routing > 0, "routing was timed");
+	ASSERT_TRUE(routing <= elapsed, "routing is part of the query");
+
+	vs_handle_destroy(handle);
+}
+
+TEST(routing_time_paged)
+{
+	check_routing_time(result, "pages");
+}
+
+TEST(routing_time_flat)
+{
+	check_routing_time(result, "flat");
 }
 
 TEST(bindings_query_above_default_limits)

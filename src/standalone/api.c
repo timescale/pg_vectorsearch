@@ -259,6 +259,12 @@ vs_handle_query(
 			handle->qctx, query, k, nprobe, mode, rerank, result_ids);
 }
 
+uint64_t
+vs_handle_last_routing_ns(const VsHandle *handle)
+{
+	return handle != NULL ? prism_query_ctx_last_routing_ns(handle->qctx) : 0;
+}
+
 void
 vs_handle_destroy(VsHandle *handle)
 {
