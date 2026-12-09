@@ -81,20 +81,38 @@ struct PrismCentroidScratch
 	bool	 fs_lut_valid;
 };
 
+/*
+ * Candidates a level can expose at the given beam width.
+ *
+ * A kept node's children can span two pages when fan_out exceeds the
+ * per-page entry capacity (e.g. fan_out 74 vs 72 entries at dim 768), so
+ * a level can expose up to beam * 2 pages of candidates. Sizing by
+ * pages * capacity keeps the buffer an upper bound and stops the level
+ * scan from silently truncating the farthest kept parent's tail children.
+ */
+static uint64_t
+candidate_capacity(Dimension dim, uint32_t max_beam_width)
+{
+	uint64_t max_per_page = prism_centroid_max_entries(dim);
+	uint64_t cand_cap	  = max_beam_width * max_per_page * 2;
+
+	return cand_cap < max_per_page * 4 ? max_per_page * 4 : cand_cap;
+}
+
+uint64_t
+prism_centroid_scratch_buffer_bytes(Dimension dim, uint32_t max_beam_width)
+{
+	return candidate_capacity(dim, max_beam_width) * sizeof(Candidate);
+}
+
 PrismCentroidScratch *
 prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width)
 {
 	uint32_t max_per_page = prism_centroid_max_entries(dim);
+	uint64_t cand_cap	  = candidate_capacity(dim, max_beam_width);
 
-	/* A kept node's children can span two pages when fan_out exceeds
-	 * the per-page entry capacity (e.g. fan_out 74 vs 72 entries at
-	 * dim 768), so a level can expose up to beam * 2 pages of
-	 * candidates; sizing by pages * capacity keeps the buffer an upper
-	 * bound and stops the level scan from silently truncating the
-	 * farthest kept parent's tail children. */
-	uint32_t cand_cap = max_beam_width * max_per_page * 2;
-	if (cand_cap < max_per_page * 4)
-		cand_cap = max_per_page * 4;
+	if (cand_cap > UINT32_MAX)
+		return NULL;
 
 	/* The scratch owns a dedicated child context: every buffer —
 	 * including later growth, which can run under a caller's per-row
@@ -112,7 +130,7 @@ prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width)
 	}
 
 	s->memctx			 = vs_memctx_current();
-	s->cand_cap			 = cand_cap;
+	s->cand_cap			 = (uint32_t)cand_cap;
 	s->max_per_page		 = max_per_page;
 	s->buf_a			 = vs_alloc(cand_cap * sizeof(Candidate));
 	s->buf_b			 = vs_alloc(cand_cap * sizeof(Candidate));

@@ -187,7 +187,7 @@ _PG_init(void)
 			&prism_nprobe,
 			0,
 			0,
-			10000,
+			INT_MAX,
 			PGC_USERSET,
 			0,
 			NULL,

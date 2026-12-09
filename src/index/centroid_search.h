@@ -94,8 +94,12 @@ typedef struct PrismCentroidScratch PrismCentroidScratch;
  * candidates per level. Returns NULL on failure. cleanup releases
  * the underlying buffers.
  */
-PrismCentroidScratch	  *
+PrismCentroidScratch *
 prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width);
+
+/* Size of the largest single buffer a scratch of that beam width holds. */
+uint64_t
+prism_centroid_scratch_buffer_bytes(Dimension dim, uint32_t max_beam_width);
 void prism_centroid_scratch_free(PrismCentroidScratch *scratch);
 
 /* ----------------------------------------------------------------
