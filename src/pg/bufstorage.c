@@ -161,8 +161,10 @@ pg_read_page(VsStorage *self, BlockNumber blkno)
 			 * pgBufferUsage (EXPLAIN BUFFERS) but, taking a locator rather
 			 * than a Relation, cannot attribute it to the index the way
 			 * ReadBuffer does. Do that here, or pg_statio_*_indexes shows a
-			 * warm prism index with almost no block hits.
+			 * warm prism index with almost no block hits. A hit is also a
+			 * fetch, and the view reports the difference as blocks read.
 			 */
+			pgstat_count_buffer_read(s->index);
 			pgstat_count_buffer_hit(s->index);
 		}
 		else
