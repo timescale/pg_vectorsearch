@@ -411,6 +411,17 @@ void
 vs_topk_insert_unique(
 		VsTopK *topk, Distance distance, Distance error, uint64_t id)
 {
+	vs_topk_insert_unique_payload(topk, distance, error, id, 0);
+}
+
+void
+vs_topk_insert_unique_payload(
+		VsTopK	*topk,
+		Distance distance,
+		Distance error,
+		uint64_t id,
+		uint32_t payload)
+{
 	Distance lb = distance - error;
 	Distance ub = distance + error;
 
@@ -456,6 +467,7 @@ vs_topk_insert_unique(
 			.error	  = error,
 			.id		  = id,
 			.src	  = topk->cur_src,
+			.payload  = payload,
 	};
 }
 

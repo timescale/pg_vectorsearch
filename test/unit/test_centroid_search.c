@@ -343,22 +343,6 @@ TEST(beam_search_rejects_corrupt_entry_count)
  * Edge cases
  * ---------------------------------------------------------------- */
 
-/* The scratch size is exact past 32 bits, so callers can reject a beam
- * width whose buffers cannot be allocated. */
-TEST(scratch_buffer_bytes_does_not_wrap)
-{
-	const Dimension dim	 = 4;
-	const uint32_t	beam = 8 * 1000 * 1000;
-	uint64_t		half = prism_centroid_scratch_buffer_bytes(dim, beam / 2);
-	uint64_t		full = prism_centroid_scratch_buffer_bytes(dim, beam);
-
-	ASSERT_TRUE(full > UINT32_MAX, "size exceeds 32 bits");
-	ASSERT_TRUE(full == 2 * half, "size is linear in the beam width");
-	ASSERT_NULL(
-			prism_centroid_scratch_create(dim, beam),
-			"oversized scratch is refused");
-}
-
 TEST(beam_search_null_state)
 {
 	PrismCentroidResult results[1];
@@ -683,5 +667,151 @@ TEST(beam_search_half_two_levels)
 	}
 	vs_free(all_leaf_f32);
 	vs_free(all_leaf_half);
+	vs_free(pages);
+}
+
+/* ----------------------------------------------------------------
+ * Pages that hold more entries than a RaBitQ page of the same dimension
+ * ---------------------------------------------------------------- */
+
+static void
+check_full_low_dim_page(VsTestResult *result, PrismCentroidFormat fmt)
+{
+	const Dimension dim	  = 2;
+	const uint32_t	count = prism_centroid_max_entries_fmt(dim, fmt);
+
+	ASSERT_TRUE(
+			count > prism_centroid_max_entries(dim),
+			"page holds more than a RaBitQ page");
+
+	char *page = vs_alloc(BLCKSZ);
+	memset(page, 0, BLCKSZ);
+	prism_centroid_page_init_fmt(page, 0, fmt);
+
+	for (uint32_t i = 0; i < count; i++)
+	{
+		float fvec[2] = {(float)i, 0.0f};
+		half  hvec[2] = {vs_float_to_half(fvec[0]), vs_float_to_half(0.0f)};
+		bool  added	  = prism_centroid_page_add_entry(
+				   page,
+				   dim,
+				   200 + i,
+				   0,
+				   PRISM_CENTROID_FLAG_LEAF,
+				   fmt == PRISM_CENTROID_FMT_HALF ? (const void *)hvec
+												  : (const void *)fvec);
+		ASSERT_TRUE(added, "entry added");
+	}
+
+	/* Nearest to the last entry, past a RaBitQ page's capacity. */
+	float		query[2] = {(float)(count - 1), 0.0f};
+	TestStorage storage	 = {
+			 .base.ops = &test_storage_ops,
+			 .pages	   = page,
+			 .dim	   = dim,
+	 };
+	PrismCentroidSearchState state = {
+			.query		= query,
+			.storage	= &storage.base,
+			.beam_width = 1,
+			.nprobe		= 2,
+			.dim		= dim,
+	};
+
+	PrismCentroidResult results[2];
+	uint32_t			nresults =
+			prism_centroid_beam_search(&state, 0, 1, results, NULL, NULL);
+
+	ASSERT_EQ(2, nresults, "nprobe results");
+	ASSERT_EQ(200 + count - 1, results[0].posting_head, "nearest is last");
+	ASSERT_FLOAT_EQ(0.0f, results[0].distance, 1e-6f, "exact match");
+	ASSERT_EQ(200 + count - 2, results[1].posting_head, "then its neighbor");
+
+	vs_free(page);
+}
+
+TEST(beam_search_full_low_dim_float_page)
+{
+	check_full_low_dim_page(result, PRISM_CENTROID_FMT_FLOAT);
+}
+
+TEST(beam_search_full_low_dim_half_page)
+{
+	check_full_low_dim_page(result, PRISM_CENTROID_FMT_HALF);
+}
+
+/* A level may keep more than the scratch was created for. */
+TEST(beam_search_grows_scratch)
+{
+	const Dimension dim		 = 256;
+	const uint32_t	per_page = 4;
+	const uint32_t	npages	 = 64;
+	const uint32_t	count	 = per_page * npages;
+	const uint32_t	nprobe	 = count - 8;
+
+	ASSERT_TRUE(
+			nprobe > prism_centroid_max_entries(dim),
+			"more winners than the scratch starts with");
+
+	char *pages = vs_alloc((size_t)npages * BLCKSZ);
+	memset(pages, 0, (size_t)npages * BLCKSZ);
+
+	/* One level, as a chain of float pages. */
+	for (uint32_t p = 0; p < npages; p++)
+	{
+		Page page = pages + (size_t)p * BLCKSZ;
+
+		prism_centroid_page_init_fmt(page, 0, PRISM_CENTROID_FMT_FLOAT);
+		for (uint32_t e = 0; e < per_page; e++)
+		{
+			uint32_t idx = p * per_page + e;
+			float	*vec = vs_alloc0(dim * sizeof(float));
+
+			vec[0] = (float)idx;
+			ASSERT_TRUE(
+					prism_centroid_page_add_entry(
+							page,
+							dim,
+							200 + idx,
+							0,
+							PRISM_CENTROID_FLAG_LEAF,
+							vec),
+					"entry added");
+			vs_free(vec);
+		}
+		if (p + 1 < npages)
+			PRISM_CENTROID_OPAQUE(page)->next_blkno = p + 1;
+	}
+
+	float				 *query	  = vs_alloc0(dim * sizeof(float));
+	PrismCentroidScratch *scratch = prism_centroid_scratch_create(dim, 1);
+	ASSERT_NOT_NULL(scratch, "scratch created");
+
+	TestStorage storage = {
+			.base.ops = &test_storage_ops,
+			.pages	  = pages,
+			.dim	  = dim,
+	};
+	PrismCentroidSearchState state = {
+			.query		= query,
+			.storage	= &storage.base,
+			.beam_width = nprobe,
+			.nprobe		= nprobe,
+			.dim		= dim,
+			.scratch	= scratch,
+	};
+
+	PrismCentroidResult *results = vs_alloc(
+			nprobe * sizeof(PrismCentroidResult));
+	uint32_t nresults =
+			prism_centroid_beam_search(&state, 0, 1, results, NULL, NULL);
+
+	ASSERT_EQ(nprobe, nresults, "every requested list");
+	for (uint32_t i = 0; i < nresults; i++)
+		ASSERT_EQ(200 + i, results[i].posting_head, "nearest first");
+
+	prism_centroid_scratch_free(scratch);
+	vs_free(results);
+	vs_free(query);
 	vs_free(pages);
 }

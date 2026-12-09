@@ -51,6 +51,7 @@ typedef struct VsTopKEntry
 	Distance error;	   /* symmetric error margin (>= 0) */
 	uint64_t id;	   /* encoded TID or generic identifier */
 	uint32_t src;	   /* diagnostic: source rank stamped at insert */
+	uint32_t payload;  /* caller's data, carried with the entry */
 } VsTopKEntry;
 
 /* ----------------------------------------------------------------
@@ -157,6 +158,14 @@ void vs_topk_reset_to_k(VsTopK *topk, uint32_t k);
  */
 void vs_topk_insert_unique(
 		VsTopK *topk, Distance distance, Distance error, uint64_t id);
+
+/* As vs_topk_insert_unique, carrying `payload` on the entry. */
+void vs_topk_insert_unique_payload(
+		VsTopK	*topk,
+		Distance distance,
+		Distance error,
+		uint64_t id,
+		uint32_t payload);
 
 /*
  * Insert a candidate. Pruned if lower_bound >= threshold.
