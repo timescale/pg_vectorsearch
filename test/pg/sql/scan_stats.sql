@@ -26,8 +26,10 @@ SET prism.nprobe = 8;
 -- buffer-id cache; from the second query on, warm pages come back through
 -- ReadRecentBuffer. The hit count must keep growing across those later
 -- queries, or the statistics views under-report a warm index almost
--- completely. pg_stat_force_next_flush makes the pending counts visible
--- without waiting for the flush interval.
+-- completely. Each hit is also a fetch, or pg_statio_*_indexes, which
+-- reports fetches minus hits as idx_blks_read, goes negative.
+-- pg_stat_force_next_flush makes the pending counts visible without waiting
+-- for the flush interval.
 SHOW prism.recent_buffers;
 SELECT count(*) FROM (SELECT id FROM scan_stats_test
     ORDER BY v <-> '[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]' LIMIT 5) t;
@@ -35,13 +37,17 @@ SELECT count(*) FROM (SELECT id FROM scan_stats_test
     ORDER BY v <-> '[0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0]' LIMIT 5) t;
 SELECT pg_stat_force_next_flush();
 CREATE TEMP TABLE hits_before AS
-    SELECT pg_stat_get_blocks_hit('scan_stats_idx'::regclass) AS hits;
+    SELECT pg_stat_get_blocks_hit('scan_stats_idx'::regclass) AS hits,
+           pg_stat_get_blocks_fetched('scan_stats_idx'::regclass) AS fetched;
 
 SELECT count(*) FROM (SELECT id FROM scan_stats_test
     ORDER BY v <-> '[0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0]' LIMIT 5) t;
 SELECT pg_stat_force_next_flush();
 SELECT pg_stat_get_blocks_hit('scan_stats_idx'::regclass) > hits
     AS warm_index_hits_counted FROM hits_before;
+SELECT pg_stat_get_blocks_fetched('scan_stats_idx'::regclass) - fetched >=
+       pg_stat_get_blocks_hit('scan_stats_idx'::regclass) - hits
+    AS warm_index_hits_are_fetches FROM hits_before;
 
 -- ============================================================
 -- Scans and searches
