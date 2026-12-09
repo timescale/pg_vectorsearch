@@ -622,6 +622,7 @@ cmd_bench_search(CmdContext *ctx)
 	uint32_t *result_ids = malloc(config.k * sizeof(uint32_t));
 	double	  recall_sum = 0.0;
 	double	  lat_sum	 = 0.0;
+	double	  route_sum	 = 0.0;
 	double	  lat_min	 = 1e30;
 	double	  lat_max	 = 0.0;
 
@@ -699,6 +700,7 @@ cmd_bench_search(CmdContext *ctx)
 
 			double lat_us = (double)(t_end - t_start) / 1000.0;
 			lat_sum += lat_us;
+			route_sum += (double)vs_handle_last_routing_ns(handle) / 1000.0;
 			if (lat_us < lat_min)
 				lat_min = lat_us;
 			if (lat_us > lat_max)
@@ -731,8 +733,9 @@ cmd_bench_search(CmdContext *ctx)
 	 * Report
 	 * -------------------------------------------------------- */
 
-	double avg_lat = cmd_ratio(lat_sum, (double)total_queries);
-	double qps	   = cmd_ratio(1e6, avg_lat);
+	double avg_lat	 = cmd_ratio(lat_sum, (double)total_queries);
+	double avg_route = cmd_ratio(route_sum, (double)total_queries);
+	double qps		 = cmd_ratio(1e6, avg_lat);
 	/* nqueries is non-zero: the run bails above when it is not. */
 	double recall = recall_sum / nqueries;
 
@@ -750,6 +753,7 @@ cmd_bench_search(CmdContext *ctx)
 	if (gt_neighbors != NULL)
 		printf("  Recall@%u:   %.4f\n", config.k, recall);
 	printf("  Avg latency: %.2f us\n", avg_lat);
+	printf("  Avg routing: %.2f us\n", avg_route);
 	printf("  Min latency: %.2f us\n", lat_min);
 	printf("  Max latency: %.2f us\n", lat_max);
 	printf("  QPS:         %.0f\n", qps);
@@ -769,6 +773,7 @@ cmd_bench_search(CmdContext *ctx)
 		Kv *metrics = kv_arr();
 		kv_arr_add_metric(metrics, "1/s", qps, "qps");
 		kv_arr_add_metric(metrics, "us", avg_lat, "avg_lat_us");
+		kv_arr_add_metric(metrics, "us", avg_route, "avg_route_us");
 		kv_arr_add_metric(metrics, "s", build_ms / 1000.0, "build_s");
 		if (gt_neighbors != NULL)
 			kv_arr_add_metric(metrics, "ratio", recall, "recall");

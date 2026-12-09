@@ -18,10 +18,12 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "algo/topk.h"
 #include "algo/vecops.h"
 #include "core/memory.h"
+#include "core/platform.h"
 #include "index/posting_page.h"
 #include "index/posting_scan.h"
 #include "index/query_scan.h"
@@ -39,6 +41,7 @@ struct PrismQueryCtx
 	/* Shared search context (paged mode) */
 	PrismQueryState search;
 	bool			has_query_state;
+	uint64_t		last_routing_ns; /* centroid routing time, last query */
 
 	/* Reranking (standalone-specific) */
 	VsTopK		 rerank_topk;
@@ -213,9 +216,11 @@ exec_paged(
 	 * so the k rows it asked for are the most that may be written. A
 	 * caller wanting a tied run would have to pass its capacity.
 	 */
+	PrismQueryStats stats = {0};
 	prism_query_execute(
-			&ctx->search, query, k, nprobe, mode, rerank, false, NULL);
+			&ctx->search, query, k, nprobe, mode, rerank, false, &stats);
 	vs_memctx_switch(old);
+	ctx->last_routing_ns = stats.centroid_ns;
 
 	uint32_t nresults = ctx->search.nresults;
 	if (nresults > k)
@@ -228,6 +233,20 @@ exec_paged(
 	}
 
 	return nresults;
+}
+
+static uint64_t
+now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t
+prism_query_ctx_last_routing_ns(const PrismQueryCtx *ctx)
+{
+	return ctx->last_routing_ns;
 }
 
 /* ----------------------------------------------------------------
@@ -254,6 +273,8 @@ exec_fallback(
 
 	VsMemCtx old_ctx = vs_memctx_switch(ctx->arena);
 	vs_memctx_reset(ctx->arena);
+
+	uint64_t route_start = now_ns();
 
 	/* Normalize query */
 	const float *qvec = query;
@@ -303,6 +324,8 @@ exec_fallback(
 			 ctx->beam_results,
 			 NULL,
 			 &beam_stats);
+
+	ctx->last_routing_ns = now_ns() - route_start;
 
 	vs_memctx_switch(old_ctx);
 

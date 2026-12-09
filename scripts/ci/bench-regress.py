@@ -24,8 +24,21 @@ from textwrap import indent
 
 SUITES = (
     "distance", "idset", "quantize", "rabitq-kernel", "page-score",
-    "fastscan-kernel", "topk", "rotation", "search", "cluster",
+    "fastscan-kernel", "topk", "rotation", "search", "search-routing",
+    "cluster",
 )
+# Suites that run another suite's command with their own arguments.
+# The paged index is kept reproducible without changing the query path.
+# search-routing probes every list of a many-list index, so routing is a
+# large share of the query.
+PAGED = ["--posting-layout", "pages", "--workers", "0"]
+VARIANTS = {
+    "search": ("search", PAGED),
+    "search-routing": ("search", PAGED + [
+        "--dim", "1024", "--nlist", "5000", "--nprobe", "5000",
+        "--centroid-fmt", "rabitq",
+    ]),
+}
 CLUSTER_CASES = {"lloyd(cblas)", "lloyd", "hamerly", "elkan", "pgvector"}
 OVERRIDE = re.compile(
     r"^disable-check:[ \t]*bench[ \t\r]*$", re.IGNORECASE | re.MULTILINE
@@ -99,17 +112,15 @@ def print_log_tail(path, lines):
 def run_benchmark(side, cli, suite, output, summary):
     result = output / f"{suite}.{side}.json"
     log_path = output / f"{suite}.{side}.log"
-    args = [cli, "bench", suite, f"--json={result}"]
-    if suite == "search":
-        # Keep the paged index reproducible without changing the query path.
-        args += ["--posting-layout", "pages", "--workers", "0"]
+    command, options = VARIANTS.get(suite, (suite, []))
+    args = [cli, "bench", command, f"--json={result}", *options]
     with log_path.open("w", encoding="utf-8") as log:
         try:
             subprocess.run(
                 args,
                 check=True, stdout=log, stderr=subprocess.STDOUT,
             )
-            validate_result(suite, result)
+            validate_result(command, result)
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"Error: {exc}", file=log)
         else:
@@ -127,11 +138,12 @@ def note(summary, text=""):
 def compare_suite(suite, base_cli, head_cli, base_suites, head_suites,
                   output, summary):
     note(summary, f"\n### {suite}\n")
-    if suite not in head_suites:
-        note(summary, f"Error: head does not list {suite}")
+    command = VARIANTS.get(suite, (suite, []))[0]
+    if command not in head_suites:
+        note(summary, f"Error: head does not list {command}")
         return ERROR
 
-    new = suite not in base_suites
+    new = command not in base_suites
     if not new:
         base_result = run_benchmark("base", base_cli, suite, output, summary)
         if base_result is None:

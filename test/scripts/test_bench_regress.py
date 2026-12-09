@@ -93,6 +93,14 @@ class BenchRegressTest(unittest.TestCase):
         ], trace[:6])
         self.assertTrue((output / "distance.base.json").stat().st_size)
 
+    def test_search_routing_variant(self):
+        output, trace = self.benchmark("ok")
+        self.assertIn("base search", trace)
+        self.assertIn("base search-routing", trace)
+        self.assertIn(
+            "compare search-routing.base.json search-routing.head.json", trace)
+        self.assertTrue((output / "search-routing.head.json").stat().st_size)
+
     def test_new_suite_is_unpaired(self):
         output, trace = self.benchmark("new")
         self.assertNotIn("base rotation", trace)

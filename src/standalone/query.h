@@ -57,6 +57,9 @@ uint32_t prism_query_exec(
 		bool		   rerank,
 		uint32_t	  *result_ids);
 
+/* Time the last query spent routing to posting lists, in nanoseconds. */
+uint64_t prism_query_ctx_last_routing_ns(const PrismQueryCtx *ctx);
+
 /*
  * Score a cluster begun with prism_posting_scan_begin_flat or
  * prism_posting_scan_begin_cluster. A flat buffer has no page header, so it
