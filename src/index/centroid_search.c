@@ -50,10 +50,9 @@ struct PrismCentroidScratch
 	 * (re)allocation of a scratch buffer must go to this context, never
 	 * to the current one. */
 	VsMemCtx   memctx;
-	uint32_t   cand_cap;	 /* size of buf_a / buf_b */
 	uint32_t   max_per_page; /* size of the f_add..symmetric_scratch arrays */
-	Candidate *buf_a;
-	Candidate *buf_b;
+	Candidate *winners;		 /* nodes kept at the current level */
+	uint32_t   winners_cap;
 	float	  *f_add;
 	float	  *f_rescale;
 	Distance  *distances;
@@ -81,37 +80,57 @@ struct PrismCentroidScratch
 	bool	 fs_lut_valid;
 };
 
-/*
- * Candidates a level can expose at the given beam width.
- *
- * A kept node's children can span two pages when fan_out exceeds the
- * per-page entry capacity (e.g. fan_out 74 vs 72 entries at dim 768), so
- * a level can expose up to beam * 2 pages of candidates. Sizing by
- * pages * capacity keeps the buffer an upper bound and stops the level
- * scan from silently truncating the farthest kept parent's tail children.
- */
-static uint64_t
-candidate_capacity(Dimension dim, uint32_t max_beam_width)
+/* Grow the winners array to hold `needed` entries. Contents are lost. */
+static void
+reserve_winners(PrismCentroidScratch *scratch, uint32_t needed)
 {
-	uint64_t max_per_page = prism_centroid_max_entries(dim);
-	uint64_t cand_cap	  = max_beam_width * max_per_page * 2;
+	if (needed <= scratch->winners_cap)
+		return;
 
-	return cand_cap < max_per_page * 4 ? max_per_page * 4 : cand_cap;
+	uint64_t new_cap = (uint64_t)scratch->winners_cap * 2;
+	if (new_cap < needed)
+		new_cap = needed;
+	if (new_cap > UINT32_MAX)
+		new_cap = UINT32_MAX;
+
+	vs_free(scratch->winners);
+	scratch->winners =
+			vs_memctx_alloc(scratch->memctx, new_cap * sizeof(Candidate));
+	scratch->winners_cap = (uint32_t)new_cap;
 }
 
-uint64_t
-prism_centroid_scratch_buffer_bytes(Dimension dim, uint32_t max_beam_width)
+/* The most entries one centroid page holds, whatever its format. */
+static uint32_t
+max_entries_any_format(Dimension dim)
 {
-	return candidate_capacity(dim, max_beam_width) * sizeof(Candidate);
+	static const PrismCentroidFormat formats[] = {
+			PRISM_CENTROID_FMT_RABITQ,
+			PRISM_CENTROID_FMT_FASTSCAN,
+			PRISM_CENTROID_FMT_FLOAT,
+			PRISM_CENTROID_FMT_HALF,
+	};
+	uint32_t max_entries = 0;
+
+	for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+	{
+		uint32_t n = prism_centroid_max_entries_fmt(dim, formats[i]);
+
+		if (n > max_entries)
+			max_entries = n;
+	}
+	return max_entries;
 }
 
 PrismCentroidScratch *
 prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width)
 {
 	uint32_t max_per_page = prism_centroid_max_entries(dim);
-	uint64_t cand_cap	  = candidate_capacity(dim, max_beam_width);
+	uint32_t max_scored	  = max_entries_any_format(dim);
+	uint32_t winners_cap  = max_beam_width > max_per_page ? max_beam_width
+														  : max_per_page;
 
-	if (cand_cap > UINT32_MAX)
+	/* The extract buffer is twice the winners, counted in 32 bits. */
+	if (winners_cap > UINT32_MAX / 2)
 		return NULL;
 
 	/* The scratch owns a dedicated child context: every buffer —
@@ -130,25 +149,20 @@ prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width)
 	}
 
 	s->memctx			 = vs_memctx_current();
-	s->cand_cap			 = (uint32_t)cand_cap;
 	s->max_per_page		 = max_per_page;
-	s->buf_a			 = vs_alloc(cand_cap * sizeof(Candidate));
-	s->buf_b			 = vs_alloc(cand_cap * sizeof(Candidate));
+	s->winners_cap		 = winners_cap;
+	s->winners			 = vs_alloc(winners_cap * sizeof(Candidate));
 	s->f_add			 = vs_alloc(max_per_page * sizeof(float));
 	s->f_rescale		 = vs_alloc(max_per_page * sizeof(float));
-	s->distances		 = vs_alloc(max_per_page * sizeof(Distance));
+	s->distances		 = vs_alloc(max_scored * sizeof(Distance));
 	s->lower_bounds		 = vs_alloc(max_per_page * sizeof(Distance));
 	s->multi_scratch	 = vs_alloc(max_per_page * sizeof(float));
 	s->symmetric_scratch = vs_alloc(max_per_page * sizeof(uint32_t));
 
-	/* Reusable top-K and extract buffer (resized to actual k per
-	 * select_topk_bounded call). Initial k=max_beam_width is just
-	 * a starting size — the reset path repalloc's within the
-	 * topk's memctx for different k. */
-	vs_topk_init(&s->level_topk, max_beam_width);
-	s->entries_cap = max_beam_width * 4;
-	if (s->entries_cap < 64)
-		s->entries_cap = 64;
+	/* Reusable top-K and extract buffer. Both grow when estimates that
+	 * cannot be told apart make a level keep more than it asked for. */
+	vs_topk_init(&s->level_topk, winners_cap);
+	s->entries_cap = winners_cap * 2;
 	s->entries_buf = vs_alloc(s->entries_cap * sizeof(VsTopKEntry));
 
 	/* Fastscan LUT (worst-case hacc size for this dim). Allocated
@@ -195,14 +209,69 @@ exact_internal_slots(
 	return ex->cents + (size_t)off * dim;
 }
 
+/* Offer a scored centroid entry to the level's top-K. */
+static inline void
+offer_candidate(
+		VsTopK	   *topk,
+		BlockNumber page_blkno,
+		uint32_t	page_idx,
+		BlockNumber child_blkno,
+		Distance	distance,
+		Distance	error)
+{
+	vs_topk_insert_unique_payload(
+			topk,
+			distance,
+			error,
+			((uint64_t)page_blkno << 16) | page_idx,
+			child_blkno);
+}
+
+/* The child page of entry `i` on a centroid page. */
+static inline BlockNumber
+entry_child(Page page, PrismCentroidFormat fmt, Dimension dim, uint16_t i)
+{
+	if (fmt == PRISM_CENTROID_FMT_FASTSCAN)
+		return prism_centroid_fastscan_group_child(
+				(char *)PageGetContents(page),
+				i / VS_FASTSCAN_GROUP,
+				dim)[i % VS_FASTSCAN_GROUP];
+
+	return prism_centroid_meta(page, i)->child_blkno;
+}
+
 /*
- * Score all centroids on a single page, appending to candidates.
- * Returns the new candidate count.
+ * Offer every entry of a page to the level's top-K, given the distance
+ * from the query to each one.
  *
- * Dispatches based on page data format:
- *   RABITQ → batch multi-candidate scoring via cs
- *   FLOAT  → vs_l2_distance_squared (exact, error=0)
- *   HALF   → vs_f16_l2_squared (exact, error=0)
+ * The distances are true distances to the stored centroids, not RaBitQ
+ * estimates, so the candidates carry no error bound.
+ */
+static void
+offer_page_candidates(
+		VsTopK			   *topk,
+		Page				page,
+		BlockNumber			page_blkno,
+		PrismCentroidFormat fmt,
+		Dimension			dim,
+		uint16_t			count,
+		const Distance	   *distances)
+{
+	for (uint16_t i = 0; i < count; i++)
+	{
+		BlockNumber child = entry_child(page, fmt, dim, i);
+
+		offer_candidate(topk, page_blkno, i, child, distances[i], 0.0f);
+	}
+}
+
+/*
+ * Score every centroid on a page and offer each one to the level's
+ * top-K. Returns the number of entries scored.
+ *
+ * RaBitQ and fastscan pages are scored as estimates with an error
+ * bound. Float and half pages hold the centroids themselves, so their
+ * distances are exact.
  */
 static uint32_t
 score_page(
@@ -210,22 +279,16 @@ score_page(
 		Page							page,
 		BlockNumber						page_blkno,
 		Dimension						dim,
-		Candidate					   *cands,
-		uint32_t						cand_count,
-		uint32_t						cand_cap,
 		PrismCentroidScratch		   *cs)
 {
+	VsTopK *topk = &cs->level_topk;
+
 	PrismCentroidPageOpaque *opaque = PRISM_CENTROID_OPAQUE(page);
 	uint16_t				 count	= opaque->entry_count;
 	PrismCentroidFormat		 fmt	= prism_centroid_page_format(page);
 
-	/* The on-disk entry_count drives every loop below -- the RABITQ
-	 * branch fills the max_per_page-sized scratch arrays with `count`
-	 * entries, and the other branches read `count` entries off the page.
-	 * A count past the format's real capacity (corruption, a truncated
-	 * write) would overrun the scratch or read past the page, so reject
-	 * it loudly rather than act on it. The RABITQ capacity equals the
-	 * scratch size the state was built with (prism_centroid_max_entries). */
+	/* An entry count past what the format fits on a page (corruption, a
+	 * truncated write) would overrun the scratch or read past the page. */
 	uint32_t max_entries = prism_centroid_max_entries_fmt(dim, fmt);
 	if (count > max_entries)
 		vs_error(
@@ -237,7 +300,7 @@ score_page(
 				max_entries);
 
 	if (count == 0)
-		return cand_count;
+		return 0;
 
 	/* Build-time hook: when the build collected this page's exact float
 	 * centroids (internal levels only; see PrismExactInternalCentroids), score
@@ -253,28 +316,16 @@ score_page(
 
 		if (exact != NULL)
 		{
-			char *content = (char *)PageGetContents(page);
-
-			for (uint16_t i = 0; i < count && cand_count < cand_cap; i++)
+			for (uint16_t i = 0; i < count; i++)
 			{
-				BlockNumber child;
+				const float *centroid = exact + (size_t)i * dim;
 
-				if (fmt == PRISM_CENTROID_FMT_FASTSCAN)
-					child = prism_centroid_fastscan_group_child(
-							content,
-							i / VS_FASTSCAN_GROUP,
-							dim)[i % VS_FASTSCAN_GROUP];
-				else
-					child = prism_centroid_meta(page, i)->child_blkno;
-
-				cands[cand_count].child_blkno = child;
-				ItemPointerSet(&cands[cand_count].origin, page_blkno, i);
-				cands[cand_count].distance = vs_l2_distance_squared(
-						state->query, exact + (size_t)i * dim, dim);
-				cands[cand_count].error = 0.0f;
-				cand_count++;
+				cs->distances[i] =
+						vs_l2_distance_squared(state->query, centroid, dim);
 			}
-			return cand_count;
+			offer_page_candidates(
+					topk, page, page_blkno, fmt, dim, count, cs->distances);
+			return count;
 		}
 	}
 
@@ -333,21 +384,24 @@ score_page(
 					cs->multi_scratch);
 
 		/* Build candidates (result j → page entry count-1-j) */
-		for (uint16_t j = 0; j < count && cand_count < cand_cap; j++)
+		for (uint16_t j = 0; j < count; j++)
 		{
 			uint16_t					  page_idx = count - 1 - j;
 			const PrismCentroidEntryMeta *meta =
 					prism_centroid_meta(page, page_idx);
 
-			cands[cand_count].child_blkno = meta->child_blkno;
-			ItemPointerSet(&cands[cand_count].origin, page_blkno, page_idx);
-			cands[cand_count].distance = cs->distances[j];
-			cands[cand_count].error	   = want_bounds
-											   ? state->error_scale *
-														 (cs->distances[j] -
-														  cs->lower_bounds[j])
-											   : 0.0f;
-			cand_count++;
+			Distance error = want_bounds
+								   ? state->error_scale * (cs->distances[j] -
+														   cs->lower_bounds[j])
+								   : 0.0f;
+
+			offer_candidate(
+					topk,
+					page_blkno,
+					page_idx,
+					meta->child_blkno,
+					cs->distances[j],
+					error);
 		}
 		break;
 	}
@@ -360,9 +414,8 @@ score_page(
 							 ? vs_l2_norm_squared(state->query, dim)
 							 : 0.0f;
 
-		for (uint16_t i = 0; i < count && cand_count < cand_cap; i++)
+		for (uint16_t i = 0; i < count; i++)
 		{
-			const PrismCentroidEntryMeta *meta = prism_centroid_meta(page, i);
 			const float *fvec = prism_centroid_float_data(page, i, dim);
 			Distance	 dist;
 
@@ -384,12 +437,10 @@ score_page(
 				break;
 			}
 
-			cands[cand_count].child_blkno = meta->child_blkno;
-			ItemPointerSet(&cands[cand_count].origin, page_blkno, i);
-			cands[cand_count].distance = dist;
-			cands[cand_count].error	   = 0.0f;
-			cand_count++;
+			cs->distances[i] = dist;
 		}
+		offer_page_candidates(
+				topk, page, page_blkno, fmt, dim, count, cs->distances);
 		break;
 	}
 	case PRISM_CENTROID_FMT_FASTSCAN:
@@ -466,7 +517,7 @@ score_page(
 
 			vs_fastscan_accumulate_hacc(codes, cs->fs_lut, accum, dim);
 
-			for (uint32_t v = 0; v < g_count && cand_count < cand_cap; v++)
+			for (uint32_t v = 0; v < g_count; v++)
 			{
 				/* De-quantise the LUT accumulator the same way the
 				 * posting fastscan path does (see prune_group_neon
@@ -487,13 +538,8 @@ score_page(
 						  (err_mult * f_error_arr[v] * g_error +
 						   1e-5f * fabsf(est));
 
-				uint32_t page_idx			  = g_start + v;
-				cands[cand_count].child_blkno = child[v];
-				ItemPointerSet(
-						&cands[cand_count].origin, page_blkno, page_idx);
-				cands[cand_count].distance = est;
-				cands[cand_count].error	   = err;
-				cand_count++;
+				offer_candidate(
+						topk, page_blkno, g_start + v, child[v], est, err);
 			}
 		}
 		break;
@@ -504,9 +550,8 @@ score_page(
 							 ? vs_l2_norm_squared(state->query, dim)
 							 : 0.0f;
 
-		for (uint16_t i = 0; i < count && cand_count < cand_cap; i++)
+		for (uint16_t i = 0; i < count; i++)
 		{
-			const PrismCentroidEntryMeta *meta = prism_centroid_meta(page, i);
 			const half *hvec = prism_centroid_half_data(page, i, dim);
 			Distance	dist;
 
@@ -528,57 +573,34 @@ score_page(
 				break;
 			}
 
-			cands[cand_count].child_blkno = meta->child_blkno;
-			ItemPointerSet(&cands[cand_count].origin, page_blkno, i);
-			cands[cand_count].distance = dist;
-			cands[cand_count].error	   = 0.0f;
-			cand_count++;
+			cs->distances[i] = dist;
 		}
+		offer_page_candidates(
+				topk, page, page_blkno, fmt, dim, count, cs->distances);
 		break;
 	}
 	}
 
-	return cand_count;
+	return count;
 }
 
-/* ----------------------------------------------------------------
- * Top-K selection via VsTopK (error-bound-aware)
+/*
+ * Move the level's top-K into the winners array, nearest first.
  *
- * Selects the best candidates using VsTopK pruning. Candidates
- * with lower_bound >= threshold are pruned. With overlapping
- * error intervals, may return more than k entries.
- *
- * Results are placed sorted in out[0..return_count).
- * out must not alias cands.
- * ---------------------------------------------------------------- */
+ * With overlapping error intervals the top-K holds more than k entries.
+ * Returns the number of winners.
+ */
 static uint32_t
-select_topk_bounded(
-		PrismCentroidScratch *scratch,
-		Candidate			 *cands,
-		uint32_t			  count,
-		uint32_t			  k,
-		Candidate			 *out,
-		uint32_t			  out_cap)
+collect_winners(PrismCentroidScratch *scratch)
 {
-	if (count == 0)
+	VsTopK *topk = &scratch->level_topk;
+
+	if (topk->cand_count == 0)
 		return 0;
 
-	/* Reuse the per-scan topk and extract buffer instead of allocating
-	 * new ones every level; vs_topk_reset_to_k is O(1) unless k grows
-	 * past the allocated capacity. */
-	VsTopK *topk = &scratch->level_topk;
-	vs_topk_reset_to_k(topk, k);
-
-	/* Centroid candidates have unique ids (the buf index), so we can
-	 * skip the O(k) per-insert dedup scan. */
-	for (uint32_t i = 0; i < count; i++)
-		vs_topk_insert_unique(topk, cands[i].distance, cands[i].error, i);
-
-	/* entries_buf must hold topk->cand_count survivors; grow if needed.
-	 * Grow in the scratch's owning context: this runs under whatever
-	 * context the route was issued from — during index builds a per-row
-	 * scratch context that is reset after every tuple — while the buffer
-	 * must survive for the scratch's whole lifetime. */
+	/* Grow in the scratch's owning context: this runs under whatever
+	 * context the route was issued from, which an index build resets
+	 * after every tuple. */
 	if (topk->cand_count > scratch->entries_cap)
 	{
 		uint32_t new_cap = scratch->entries_cap * 2;
@@ -592,16 +614,20 @@ select_topk_bounded(
 
 	uint32_t nresults;
 	vs_topk_extract_sorted_unique(topk, scratch->entries_buf, &nresults);
-
-	if (nresults > out_cap)
-		nresults = out_cap;
+	reserve_winners(scratch, nresults);
 
 	for (uint32_t i = 0; i < nresults; i++)
 	{
-		uint32_t idx	= (uint32_t)scratch->entries_buf[i].id;
-		out[i]			= cands[idx];
-		out[i].distance = scratch->entries_buf[i].distance;
-		out[i].error	= scratch->entries_buf[i].error;
+		const VsTopKEntry *entry  = &scratch->entries_buf[i];
+		Candidate		  *winner = &scratch->winners[i];
+
+		winner->child_blkno = entry->payload;
+		ItemPointerSet(
+				&winner->origin,
+				(BlockNumber)(entry->id >> 16),
+				(OffsetNumber)(entry->id & 0xFFFF));
+		winner->distance = entry->distance;
+		winner->error	 = entry->error;
 	}
 
 	return nresults;
@@ -618,16 +644,12 @@ select_topk_bounded(
  */
 static uint32_t
 emit_page_children(
-		Page		page,
-		BlockNumber page_blkno,
-		Dimension	dim,
-		Candidate  *cands,
-		uint32_t	cand_count,
-		uint32_t	cand_cap)
+		Page page, BlockNumber page_blkno, Dimension dim, Candidate *cands)
 {
-	PrismCentroidPageOpaque *opaque = PRISM_CENTROID_OPAQUE(page);
-	uint16_t				 count	= opaque->entry_count;
-	PrismCentroidFormat		 fmt	= prism_centroid_page_format(page);
+	PrismCentroidPageOpaque *opaque		= PRISM_CENTROID_OPAQUE(page);
+	uint16_t				 count		= opaque->entry_count;
+	PrismCentroidFormat		 fmt		= prism_centroid_page_format(page);
+	uint32_t				 cand_count = 0;
 
 	if (fmt == PRISM_CENTROID_FMT_FASTSCAN)
 	{
@@ -644,7 +666,7 @@ emit_page_children(
 			const BlockNumber *child = (const BlockNumber *)
 					prism_centroid_fastscan_group_child(content, g, dim);
 
-			for (uint32_t v = 0; v < g_count && cand_count < cand_cap; v++)
+			for (uint32_t v = 0; v < g_count; v++)
 			{
 				cands[cand_count].child_blkno = child[v];
 				ItemPointerSet(
@@ -657,7 +679,7 @@ emit_page_children(
 		return cand_count;
 	}
 
-	for (uint16_t i = 0; i < count && cand_count < cand_cap; i++)
+	for (uint16_t i = 0; i < count; i++)
 	{
 		const PrismCentroidEntryMeta *meta = prism_centroid_meta(page, i);
 
@@ -705,9 +727,6 @@ prism_centroid_beam_search(
 			return 0;
 		scratch = owned_scratch;
 	}
-	uint32_t   cand_cap = scratch->cand_cap;
-	Candidate *buf_a	= scratch->buf_a;
-	Candidate *buf_b	= scratch->buf_b;
 
 	/* Invalidate the per-query fastscan LUT cache. Built lazily on
 	 * first FASTSCAN page encountered, then reused for all subsequent
@@ -717,11 +736,8 @@ prism_centroid_beam_search(
 	/* centroid_vecs: will be used later for copying centroid vectors */
 	(void)centroid_vecs;
 
-	/*
-	 * buf_a accumulates raw candidates from score_page.
-	 * buf_b receives the topk-selected survivors.
-	 * After selection, buf_b becomes the live set for expansion.
-	 */
+	/* Each level scores its pages into the scratch's top-K, then moves
+	 * the survivors into the winners array for the next level to expand. */
 
 	uint32_t centroid_pages_read = 0;
 
@@ -740,9 +756,12 @@ prism_centroid_beam_search(
 	 * scoring would rank candidates for a no-op selection, and level 1
 	 * re-scores its own children anyway. Emit the children directly
 	 * and skip both the scoring and the top-K pass. */
-	uint32_t	raw_count	= 0;
+	uint32_t	cand_count	= 0;
+	uint32_t	scored		= 0;
 	bool		level0_full = false;
 	BlockNumber blkno		= first_centroid_blkno;
+
+	vs_topk_reset_to_k(&scratch->level_topk, level0_keep);
 
 	while (blkno != InvalidBlockNumber)
 	{
@@ -750,83 +769,47 @@ prism_centroid_beam_search(
 		PrismCentroidPageOpaque *opaque = PRISM_CENTROID_OPAQUE(page);
 		centroid_pages_read++;
 
-		if (raw_count == 0 && opaque->next_blkno == InvalidBlockNumber &&
+		if (scored == 0 && opaque->next_blkno == InvalidBlockNumber &&
 			opaque->entry_count <= level0_keep && nlevels > 1)
 		{
-			raw_count =
-					emit_page_children(page, blkno, dim, buf_a, 0, cand_cap);
+			reserve_winners(scratch, opaque->entry_count);
+			cand_count =
+					emit_page_children(page, blkno, dim, scratch->winners);
 			level0_full = true;
 		}
 		else
-		{
-			raw_count = score_page(
-					state,
-					page,
-					blkno,
-					dim,
-					buf_a,
-					raw_count,
-					cand_cap,
-					scratch);
-		}
+			scored += score_page(state, page, blkno, dim, scratch);
 
 		BlockNumber next_blkno = opaque->next_blkno;
 		vs_storage_release_page(state->storage, blkno);
 		blkno = next_blkno;
 	}
-	if (stats && !level0_full)
-		stats->dist_calcs += raw_count;
+	if (stats)
+		stats->dist_calcs += scored;
 
-	/* Select top-K from level 0 into buf_b (skipped when the fast path
-	 * already kept everything).
-	 *
-	 * Error-bound-aware selection via VsTopK: keeps the beam_width
-	 * candidates with smallest upper bounds, plus any additional
-	 * candidates whose lower bound overlaps the threshold. For
-	 * exact formats (error=0) this returns exactly beam_width. */
-	Candidate *live;
-	Candidate *expand_buf;
-	uint32_t   cand_count;
-
-	if (level0_full)
-	{
-		live	   = buf_a;
-		expand_buf = buf_b;
-		cand_count = raw_count;
-	}
-	else
-	{
-		cand_count = select_topk_bounded(
-				scratch, buf_a, raw_count, level0_keep, buf_b, cand_cap);
-		live	   = buf_b;
-		expand_buf = buf_a;
-	}
+	/* The top-K keeps the level's k candidates with the smallest upper
+	 * bounds, plus any whose lower bound overlaps the threshold. For exact
+	 * formats (error = 0) that is exactly k. */
+	if (!level0_full)
+		cand_count = collect_winners(scratch);
 
 	/* Intermediate levels: expand winners via child_blkno */
 	for (uint8_t level = 1; level < nlevels; level++)
 	{
-		uint32_t next_count = 0;
+		uint32_t keep = (level == nlevels - 1) ? nprobe : beam_width;
+
+		scored = 0;
+		vs_topk_reset_to_k(&scratch->level_topk, keep);
 
 		for (uint32_t i = 0; i < cand_count; i++)
 		{
-			BlockNumber child_blkno = live[i].child_blkno;
-			if (child_blkno == InvalidBlockNumber)
-				continue;
+			BlockNumber cb = scratch->winners[i].child_blkno;
 
-			BlockNumber cb = child_blkno;
 			while (cb != InvalidBlockNumber)
 			{
 				Page page = vs_storage_read_page(state->storage, cb);
 				centroid_pages_read++;
-				next_count = score_page(
-						state,
-						page,
-						cb,
-						dim,
-						expand_buf,
-						next_count,
-						cand_cap,
-						scratch);
+				scored += score_page(state, page, cb, dim, scratch);
 				PrismCentroidPageOpaque *opaque = PRISM_CENTROID_OPAQUE(page);
 				BlockNumber				 nb		= opaque->next_blkno;
 				vs_storage_release_page(state->storage, cb);
@@ -834,13 +817,12 @@ prism_centroid_beam_search(
 			}
 		}
 		if (stats)
-			stats->dist_calcs += next_count;
+			stats->dist_calcs += scored;
 
-		/* Select winners into live; expand_buf is the raw input. */
-		uint32_t keep = (level == nlevels - 1) ? nprobe : beam_width;
-		cand_count	  = select_topk_bounded(
-				   scratch, expand_buf, next_count, keep, live, cand_cap);
+		cand_count = collect_winners(scratch);
 	}
+
+	const Candidate *live = scratch->winners;
 
 	/* Build results in caller-owned memory (cap at nprobe) */
 	uint32_t result_count = cand_count < nprobe ? cand_count : nprobe;

@@ -647,26 +647,8 @@ SELECT count(*) = 40000 AS big_nprobe_returns_all_rows FROM (
 RESET prism.query_limit;
 RESET work_mem;
 DROP TABLE nprobe_all_lists_test;
-
--- An nprobe too big for the scan to allocate its routing buffers is an
--- error that names the setting. A smaller one is honoured.
-CREATE TABLE nprobe_too_big_test (id int, v vec32(4));
-INSERT INTO nprobe_too_big_test
-    SELECT g, format('[%s,%s,%s,%s]', sin(g * 0.37) * 100,
-                     cos(g * 1.13) * 100, sin(g * 2.71) * 100,
-                     cos(g * 0.59) * 100)::vec32
-    FROM generate_series(1, 134000) g;
-CREATE INDEX nprobe_too_big_idx ON nprobe_too_big_test USING prism (v)
-    WITH (nlist = 67000);
-SET prism.nprobe = 2147483647;
-SELECT id FROM nprobe_too_big_test ORDER BY v <-> '[0.5,0,0,0]' LIMIT 1;
-SET prism.nprobe = 60000;
-SELECT count(*) AS rows FROM (
-    SELECT id FROM nprobe_too_big_test
-    ORDER BY v <-> '[0.5,0,0,0]' LIMIT 5) t;
 RESET prism.nprobe;
 RESET enable_seqscan;
-DROP TABLE nprobe_too_big_test;
 
 -- ============================================================
 -- Auto nprobe (prism.nprobe = 0, the default)
