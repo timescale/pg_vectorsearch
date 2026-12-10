@@ -77,9 +77,16 @@ jobs:
           TOTAL_COVERAGE=$(grep -E '^TOTAL' builddir-cov/meson-logs/coverage.txt | awk '{print $4}')
           echo "total=$TOTAL_COVERAGE" >> "$GITHUB_OUTPUT"
 
+      # The logs record the runner's environment, which can hold
+      # credentials. The upload runs only once it is removed.
+      - name: Drop the environment from the test logs
+        id: scrub
+        if: always()
+        run: python3 scripts/ci/scrub-test-logs.py builddir-cov/meson-logs
+
       - name: Upload test logs and coverage
         id: artifact
-        if: always()
+        if: always() && steps.scrub.outcome == 'success'
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4
         with:
           name: coverage-report
