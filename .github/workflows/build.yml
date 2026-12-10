@@ -25,10 +25,19 @@ jobs:
   # meant to save -- ten of them, counting the Makefile jobs.
   changes:
     name: Does this change affect the build?
-    runs-on: ubuntu-26.04
+    # Forks and fork PRs use GitHub-hosted runners.
+    runs-on: >-
+      ${{ github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          'runs-on/fleet=linux-small/env=ue1' || 'ubuntu-26.04' }}
     outputs:
       changed: ${{ steps.changed.outputs.changed }}
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           # Full history: the check below diffs against the base of the
@@ -65,7 +74,16 @@ jobs:
     name: ${{ matrix.os }} ${{ matrix.arch }} ${{ matrix.standalone && 'standalone' || matrix.pg }}${{ matrix.pg_version && format(' PG{0}', matrix.pg_version) || '' }}${{ matrix.tools == 'disabled' && ' ext-only' || '' }}${{ matrix.label && format(' {0}', matrix.label) || '' }}
     needs: changes
     if: needs.changes.outputs.changed == 'true'
-    runs-on: ${{ matrix.runner }}
+    # Forks and fork PRs use GitHub-hosted runners, as does a leg with no
+    # fleet.
+    runs-on: >-
+      ${{ matrix.fleet &&
+          github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          format('runs-on/fleet={0}/env=ue1', matrix.fleet) ||
+          matrix.runner }}
 
     strategy:
       fail-fast: false
@@ -79,12 +97,14 @@ jobs:
           # x64 debug job here would just repeat it without adding
           # coverage; arm64 exercises the NEON SIMD path the sanitizer
           # jobs (x64-only) can't reach.
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-26.04-arm
+            fleet: linux-8cpu
             os: Linux
             arch: arm64
             pg: debug
           # Standalone (no PostgreSQL).
           - runner: ubuntu-26.04
+            fleet: linux-8cpu-x64
             os: Linux
             arch: x64
             standalone: true
@@ -97,6 +117,7 @@ jobs:
           # ships no i386 PostgreSQL, so it is built from source like the
           # arm64 job's, cached under its own variant.
           - runner: ubuntu-26.04
+            fleet: linux-8cpu-x64
             os: Linux
             arch: x86-32
             pg: debug
@@ -106,6 +127,7 @@ jobs:
           # PostgreSQL 19, built from source like the other debug jobs,
           # which run 18.
           - runner: ubuntu-26.04
+            fleet: linux-8cpu-x64
             os: Linux
             arch: x64
             pg: debug
@@ -128,12 +150,16 @@ jobs:
           # library, and unit tests — the default when building from a
           # release tarball. Keeps that build shape working on every PR.
           - runner: ubuntu-26.04
+            fleet: linux-8cpu-x64
             os: Linux
             arch: x64
             pg: packaged
             tools: disabled
 
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
@@ -275,12 +301,21 @@ jobs:
     name: ${{ matrix.pg-version == '18' && 'Extension upgrade' || 'Makefile wrapper' }} PG${{ matrix.pg-version }}
     needs: changes
     if: needs.changes.outputs.changed == 'true'
-    runs-on: ubuntu-26.04
+    # Forks and fork PRs use GitHub-hosted runners.
+    runs-on: >-
+      ${{ github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          'runs-on/fleet=linux-8cpu-x64/env=ue1' || 'ubuntu-26.04' }}
     strategy:
       fail-fast: false
       matrix:
         pg-version: ['18', '19']
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
@@ -361,9 +396,18 @@ jobs:
     name: Build and test summary
     needs: [changes, build, makefile]
     if: always()
-    runs-on: ubuntu-26.04
+    # Forks and fork PRs use GitHub-hosted runners.
+    runs-on: >-
+      ${{ github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          'runs-on/fleet=linux-small/env=ue1' || 'ubuntu-26.04' }}
 
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - name: Did the build and its tests pass?
         # One line per job this gates on, so the verdict can be read
         # without opening the run. GitHub reports a matrix job as a

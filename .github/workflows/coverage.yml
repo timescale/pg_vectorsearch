@@ -15,6 +15,7 @@ on:
       - 'VERSION'
       - 'meson_options.txt'
       - 'scripts/ci/coverage.sh'
+      - '.github/workflows/coverage.yml'
   pull_request:
     branches: [main]
     paths:
@@ -27,6 +28,7 @@ on:
       - 'VERSION'
       - 'meson_options.txt'
       - 'scripts/ci/coverage.sh'
+      - '.github/workflows/coverage.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,7 +40,13 @@ permissions:
 jobs:
   coverage:
     name: Code Coverage
-    runs-on: ubuntu-26.04
+    # Forks and fork PRs use GitHub-hosted runners.
+    runs-on: >-
+      ${{ github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          'runs-on/fleet=linux-8cpu-x64/env=ue1' || 'ubuntu-26.04' }}
     permissions:
       contents: read
       pull-requests: write  # For posting coverage comments
@@ -47,6 +55,9 @@ jobs:
       id-token: write       # For GitHub Pages attestation
 
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false

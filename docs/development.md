@@ -524,6 +524,31 @@ The project uses GitHub Actions for CI with the following workflows:
 | `codeql.yml` | Push, PR, Weekly, push to `trigger/codeql`, manual | GitHub CodeQL static analysis of C, workflows and Python |
 | `coverity.yml` | Weekly, push to `trigger/coverity`, manual | Coverity Scan static analysis; Scan caps submissions, so it never runs on PRs |
 
+### Runners
+
+Pull request checks run on the RunsOn fleets in the `ue1` environment.
+A fork, or a pull request from one, uses the GitHub-hosted runner instead.
+
+| Jobs | RunsOn fleet | GitHub-hosted |
+|------|--------------|---------------|
+| x64 builds and tests, sanitizers, coverage, pgvector compat, CodeQL for C | `linux-8cpu-x64` | `ubuntu-26.04` |
+| arm64 build and test | `linux-8cpu` | `ubuntu-26.04-arm` |
+| Lint, pgspot, zizmor, CodeQL for Python and workflows | `linux-2cpu-x64` | `ubuntu-26.04` |
+| Checks that only run git and shell scripts | `linux-small` | `ubuntu-26.04` |
+| Benchmarks | see below | see below |
+
+These always use GitHub-hosted runners:
+
+- the macOS and GCC 11 builds, as no fleet has macOS or Ubuntu 22.04
+- jobs that hold release credentials: the release workflows and the
+  tarball packaging in `release-check.yml`
+- `coverity.yml` and `claude.yml`
+
+The fleets other than the benchmarks' use spot instances, so a job can
+fail when its instance is reclaimed. Re-run it.
+
+### Benchmarks
+
 The benchmark checks start non-required while we measure runner noise.
 The x64 job covers x86 SIMD, and the arm64 job covers NEON. Each compares
 the two revisions on the same machine, never across architectures.
@@ -540,6 +565,8 @@ Each job publishes its comparison in the run summary and keeps the raw
 JSON and logs in an architecture-specific artifact, even on a regression.
 A `Disable-check: bench` line in the PR description waives regressions,
 but not failed builds or invalid benchmark results.
+
+### Coverity
 
 Coverity reads an analysis model from
 [the project's settings][coverity-project] rather than from the uploaded
