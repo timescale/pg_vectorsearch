@@ -71,8 +71,16 @@ void *vs_memctx_alloc0(VsMemCtx ctx, size_t size);
 void *vs_alloc_aligned(size_t size, size_t alignment);
 void  vs_free_aligned(void *ptr);
 
-/* Context management */
+/*
+ * Context management
+ *
+ * A context is deleted with its parent. A NULL parent means the current
+ * context, as in the PostgreSQL build.
+ */
 VsMemCtx vs_memctx_create(VsMemCtx parent, const char *name);
+
+/* Create a context with no parent, which lives until it is deleted. */
+VsMemCtx vs_memctx_create_root(const char *name);
 void	 vs_memctx_delete(VsMemCtx ctx);
 void	 vs_memctx_reset(VsMemCtx ctx);
 VsMemCtx vs_memctx_switch(VsMemCtx ctx);

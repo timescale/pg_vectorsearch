@@ -44,6 +44,39 @@ TEST(context_create_delete)
 	vs_memctx_delete(ctx);
 }
 
+TEST(context_without_parent_attaches_to_current)
+{
+	VsMemCtx child = vs_memctx_create(NULL, "child");
+
+	ASSERT_TRUE(child->parent == test_ctx, "child of the current context");
+	ASSERT_TRUE(test_ctx->first_child == child, "listed under its parent");
+
+	/* Deleted with test_ctx by the teardown. */
+}
+
+TEST(root_context_ignores_current)
+{
+	VsMemCtx root = vs_memctx_create_root("root");
+
+	ASSERT_NULL(root->parent, "no parent");
+	ASSERT_NULL(test_ctx->first_child, "not listed under the current one");
+	vs_memctx_delete(root);
+}
+
+TEST(deleted_child_leaves_nothing_in_parent)
+{
+	size_t before = vs_memctx_total_allocated(test_ctx);
+
+	for (int i = 0; i < 100; i++)
+		vs_memctx_delete(vs_memctx_create(NULL, "child"));
+
+	ASSERT_EQ(
+			before,
+			vs_memctx_total_allocated(test_ctx),
+			"parent allocates nothing for its children");
+	ASSERT_NULL(test_ctx->first_child, "children unlinked");
+}
+
 TEST(alloc_and_free)
 {
 	void *ptr = vs_alloc(64);

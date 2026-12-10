@@ -125,18 +125,13 @@ arena_alloc(VsArena *arena, size_t size, size_t alignment)
 	return (void *)user_ptr;
 }
 
-/* Create a new arena context */
-VsMemCtx
-vs_memctx_create(VsMemCtx parent, const char *name)
+static VsArena *
+arena_create(VsArena *parent, const char *name)
 {
-	/* Allocate arena struct from parent or malloc */
-	VsArena *arena;
-	if (parent)
-		arena = arena_alloc(parent, sizeof(VsArena), VS_ARENA_ALIGNMENT);
-	else
-		arena = aligned_alloc(
-				VS_ARENA_ALIGNMENT,
-				align_up(sizeof(VsArena), VS_ARENA_ALIGNMENT));
+	/* Not carved from the parent, which could not give it back when the
+	 * child is deleted first. */
+	VsArena *arena = aligned_alloc(
+			VS_ARENA_ALIGNMENT, align_up(sizeof(VsArena), VS_ARENA_ALIGNMENT));
 
 	if (!arena)
 		return NULL;
@@ -146,7 +141,6 @@ vs_memctx_create(VsMemCtx parent, const char *name)
 	arena->parent	  = parent;
 	arena->block_size = VS_ARENA_BLOCK_SIZE;
 
-	/* Link into parent's child list */
 	if (parent)
 	{
 		arena->next_sibling = parent->first_child;
@@ -154,6 +148,18 @@ vs_memctx_create(VsMemCtx parent, const char *name)
 	}
 
 	return arena;
+}
+
+VsMemCtx
+vs_memctx_create(VsMemCtx parent, const char *name)
+{
+	return arena_create(parent ? parent : vs_current_memctx, name);
+}
+
+VsMemCtx
+vs_memctx_create_root(const char *name)
+{
+	return arena_create(NULL, name);
 }
 
 /* Invoke all reset callbacks for an arena */
@@ -208,9 +214,7 @@ vs_memctx_delete(VsMemCtx ctx)
 		block = next;
 	}
 
-	/* Free arena struct if it was top-level (no parent) */
-	if (!arena->parent)
-		free(arena);
+	free(arena);
 }
 
 /* Reset arena - free all allocations but keep arena */

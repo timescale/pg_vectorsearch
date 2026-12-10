@@ -103,12 +103,9 @@ vs_handle_create(
 		uint32_t		max_nprobe,
 		PrismBuildInfo *info)
 {
-	/* Create context as child of the current context if one exists,
-	 * otherwise as a top-level context. This works both when called
-	 * from the CLI (which sets up a cli_memctx) and from Python
-	 * ctypes (where no context is set). */
-	VsMemCtx parent	 = vs_current_memctx;
-	VsMemCtx memctx	 = vs_memctx_create(parent, "vs_handle");
+	/* A child of the current context if there is one, as under the CLI.
+	 * Python ctypes callers set none, so there the handle is a root. */
+	VsMemCtx memctx	 = vs_memctx_create(NULL, "vs_handle");
 	VsMemCtx old_ctx = vs_memctx_switch(memctx);
 
 	PrismCentroidFormat fmt = parse_centroid_fmt(centroid_fmt);
