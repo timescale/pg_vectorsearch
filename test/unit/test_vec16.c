@@ -126,7 +126,6 @@ TEST(half_portable_known_values)
 			{0x1.8p-25f, 0x0001},	  /* above the midpoint */
 			{0x1p-14f, 0x0400},		  /* smallest normal */
 			{0x1.ffcp-15f, 0x0400},	  /* rounds up into the normals */
-			{-0.0f, 0x8000},
 			{1e-9f, 0x0000},
 	};
 
@@ -135,6 +134,19 @@ TEST(half_portable_known_values)
 				(long long)cases[i].bits,
 				(long long)vs_float_to_half_portable(cases[i].f),
 				"known float16 bits");
+
+	/*
+	 * Negative zero is read from its bits at run time. The build's
+	 * -fno-signed-zeros lets the compiler drop the sign of a literal.
+	 */
+	volatile uint32_t neg_zero_bits = 0x80000000;
+	uint32_t		  bits			= neg_zero_bits;
+	float			  neg_zero;
+	memcpy(&neg_zero, &bits, sizeof(neg_zero));
+	ASSERT_EQ(
+			0x8000,
+			(long long)vs_float_to_half_portable(neg_zero),
+			"negative zero keeps its sign");
 
 	uint16_t nan = vs_float_to_half_portable(NAN);
 	ASSERT_TRUE(
