@@ -849,3 +849,74 @@ TEST(topk_extract_capped_adversarial)
 		}
 	}
 }
+
+/* Offer `n` candidates, an even count, in which every id occurs twice. */
+static void
+insert_replicated(VsTopK *topk, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		vs_topk_insert_unique(topk, (float)i, 0.0f, (uint64_t)(i / 2) + 1);
+}
+
+TEST(topk_extract_reuses_dedup_set)
+{
+	const uint32_t sizes[] = {400, 40, 400, 6, 200};
+	VsTopKEntry	   res[400];
+	VsTopK		   topk;
+
+	vs_topk_init(&topk, 400);
+
+	uint32_t out;
+	insert_replicated(&topk, sizes[0]);
+	vs_topk_extract_sorted(&topk, res, &out);
+	ASSERT_EQ(sizes[0] / 2, out, "first extract drops the replicas");
+
+	size_t allocated = vs_memctx_total_allocated(topk.memctx);
+
+	for (size_t s = 1; s < sizeof(sizes) / sizeof(sizes[0]); s++)
+	{
+		vs_topk_reset(&topk);
+		insert_replicated(&topk, sizes[s]);
+		vs_topk_extract_sorted(&topk, res, &out);
+
+		ASSERT_EQ(sizes[s] / 2, out, "extract drops the replicas");
+		for (uint32_t i = 0; i < out; i++)
+			ASSERT_EQ((uint64_t)i + 1, res[i].id, "best copy of each id");
+		ASSERT_EQ(
+				allocated,
+				vs_memctx_total_allocated(topk.memctx),
+				"no allocation after the first extract");
+	}
+
+	vs_topk_cleanup(&topk);
+}
+
+TEST(topk_extract_grows_dedup_set_once)
+{
+	const uint32_t sizes[] = {40, 400, 40, 400};
+	VsTopKEntry	   res[400];
+	VsTopK		   topk;
+	size_t		   allocated[4];
+
+	vs_topk_init(&topk, 400);
+
+	for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++)
+	{
+		uint32_t out;
+
+		vs_topk_reset(&topk);
+		insert_replicated(&topk, sizes[s]);
+		vs_topk_extract_sorted(&topk, res, &out);
+
+		ASSERT_EQ(sizes[s] / 2, out, "extract drops the replicas");
+		for (uint32_t i = 0; i < out; i++)
+			ASSERT_EQ((uint64_t)i + 1, res[i].id, "best copy of each id");
+		allocated[s] = vs_memctx_total_allocated(topk.memctx);
+	}
+
+	ASSERT_TRUE(allocated[1] > allocated[0], "a larger extract grows the set");
+	ASSERT_EQ(allocated[1], allocated[2], "a smaller one keeps it");
+	ASSERT_EQ(allocated[1], allocated[3], "the same size does not grow it");
+
+	vs_topk_cleanup(&topk);
+}

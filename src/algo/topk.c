@@ -317,6 +317,9 @@ vs_topk_init(VsTopK *topk, uint32_t k)
 	topk->ub_slot	= NULL;
 	topk->map_mask	= 0;
 	topk->map_shift = 0;
+
+	topk->dedup_slots  = NULL;
+	topk->dedup_nslots = 0;
 }
 
 void
@@ -329,12 +332,14 @@ vs_topk_cleanup(VsTopK *topk)
 		vs_memctx_delete(topk->memctx);
 		topk->memctx = NULL;
 	}
-	topk->ub_heap	 = NULL;
-	topk->ub_ids	 = NULL;
-	topk->candidates = NULL;
-	topk->map_ids	 = NULL;
-	topk->map_pos	 = NULL;
-	topk->ub_slot	 = NULL;
+	topk->ub_heap	   = NULL;
+	topk->ub_ids	   = NULL;
+	topk->candidates   = NULL;
+	topk->map_ids	   = NULL;
+	topk->map_pos	   = NULL;
+	topk->ub_slot	   = NULL;
+	topk->dedup_slots  = NULL;
+	topk->dedup_nslots = 0;
 }
 
 VsTopK *
@@ -393,6 +398,8 @@ vs_topk_reset_to_k(VsTopK *topk, uint32_t k)
 		topk->map_ids		= NULL;
 		topk->map_pos		= NULL;
 		topk->ub_slot		= NULL;
+		topk->dedup_slots	= NULL;
+		topk->dedup_nslots	= 0;
 	}
 	else if (topk->map_pos != NULL)
 	{
@@ -551,13 +558,25 @@ append:
  * count, additionally truncated to `cap` unique entries when cap > 0.
  */
 static uint32_t
-dedup_sorted_prefix(VsTopKEntry *results, uint32_t n, uint32_t cap)
+dedup_sorted_prefix(
+		VsTopK *topk, VsTopKEntry *results, uint32_t n, uint32_t cap)
 {
 	if (n <= 1)
 		return n;
 
+	uint32_t nslots = vs_idset_slots_for(n);
+
+	if (nslots > topk->dedup_nslots)
+	{
+		if (topk->dedup_slots != NULL)
+			vs_free(topk->dedup_slots);
+		topk->dedup_slots = vs_memctx_alloc(
+				topk->memctx, (size_t)nslots * sizeof(uint64_t));
+		topk->dedup_nslots = nslots;
+	}
+
 	VsIdSet seen;
-	vs_idset_init(&seen, n);
+	vs_idset_init_slots(&seen, topk->dedup_slots, nslots);
 
 	uint32_t w = 0;
 	for (uint32_t r = 0; r < n; r++)
@@ -568,7 +587,6 @@ dedup_sorted_prefix(VsTopKEntry *results, uint32_t n, uint32_t cap)
 		if (cap > 0 && w == cap)
 			break;
 	}
-	vs_idset_cleanup(&seen);
 	return w;
 }
 
@@ -678,7 +696,7 @@ vs_topk_extract_sorted_capped(
 	if (sel > 1)
 		qsort(results, sel, sizeof(VsTopKEntry), cmp_by_distance);
 
-	*count_out = dedup_sorted_prefix(results, sel, cap);
+	*count_out = dedup_sorted_prefix(topk, results, sel, cap);
 }
 
 uint32_t

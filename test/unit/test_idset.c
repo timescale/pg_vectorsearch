@@ -100,3 +100,28 @@ TEST(idset_shared_offset_spreads)
 
 	vs_idset_cleanup(&set);
 }
+
+TEST(idset_slots_for_keeps_half_load)
+{
+	ASSERT_EQ(2, vs_idset_slots_for(0), "smallest set");
+	ASSERT_EQ(2, vs_idset_slots_for(1), "one id");
+	ASSERT_EQ(16, vs_idset_slots_for(8), "exactly twice a power of two");
+	ASSERT_EQ(32, vs_idset_slots_for(9), "rounds up");
+}
+
+TEST(idset_over_caller_slots_starts_empty)
+{
+	uint64_t slots[32];
+	VsIdSet	 set;
+
+	vs_idset_init_slots(&set, slots, 32);
+	for (uint64_t id = 0; id < 16; id++)
+		ASSERT_TRUE(vs_idset_test_add(&set, id), "new in the first set");
+
+	/* A smaller set over the same slots sees none of them. */
+	vs_idset_init_slots(&set, slots, 8);
+	for (uint64_t id = 0; id < 4; id++)
+		ASSERT_TRUE(vs_idset_test_add(&set, id), "new in the second set");
+	ASSERT_TRUE(!vs_idset_test_add(&set, 0), "id 0 is now a member");
+	ASSERT_TRUE(!vs_idset_test_add(&set, 3), "id 3 is now a member");
+}
