@@ -386,6 +386,44 @@ TEST(reset_with_multiple_blocks)
 	vs_memctx_delete(ctx);
 }
 
+TEST(tree_size_counts_held_blocks)
+{
+	VsMemCtx ctx   = vs_memctx_create(NULL, "test");
+	VsMemCtx child = vs_memctx_create(ctx, "child");
+
+	ASSERT_EQ(0, vs_memctx_tree_size(ctx), "no blocks before allocating");
+
+	/* Spill into a second block */
+	for (int i = 0; i < 100; i++)
+		vs_memctx_alloc(ctx, 1024);
+	ASSERT_EQ(
+			2 * VS_ARENA_BLOCK_SIZE,
+			vs_memctx_tree_size(ctx),
+			"should hold two blocks");
+
+	vs_memctx_alloc(child, 1);
+	ASSERT_EQ(
+			3 * VS_ARENA_BLOCK_SIZE,
+			vs_memctx_tree_size(ctx),
+			"should include the child's block");
+
+	vs_memctx_reset(child);
+	ASSERT_EQ(
+			3 * VS_ARENA_BLOCK_SIZE,
+			vs_memctx_tree_size(ctx),
+			"a reset child keeps its first block");
+
+	/* The reset deletes the child and keeps the context's first block */
+	vs_memctx_reset(ctx);
+	ASSERT_EQ(0, vs_memctx_total_allocated(ctx), "reset clears allocations");
+	ASSERT_EQ(
+			VS_ARENA_BLOCK_SIZE,
+			vs_memctx_tree_size(ctx),
+			"reset should keep one block");
+
+	vs_memctx_delete(ctx);
+}
+
 TEST(delete_null_context)
 {
 	/* Delete on NULL should not crash */

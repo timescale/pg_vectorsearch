@@ -346,6 +346,21 @@ vs_memctx_total_allocated(VsMemCtx ctx)
 	return ctx ? ctx->total_allocated : 0;
 }
 
+/* Get bytes held from the system by a context and its descendants */
+size_t
+vs_memctx_tree_size(VsMemCtx ctx)
+{
+	size_t size = 0;
+
+	if (!ctx)
+		return 0;
+	for (VsArenaBlock *block = ctx->blocks; block; block = block->next)
+		size += block->size;
+	for (VsArena *child = ctx->first_child; child; child = child->next_sibling)
+		size += vs_memctx_tree_size(child);
+	return size;
+}
+
 /* Register a callback to be called on context reset or delete */
 void
 vs_memctx_register_reset_callback(

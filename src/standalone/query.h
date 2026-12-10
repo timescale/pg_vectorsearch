@@ -60,6 +60,10 @@ uint32_t prism_query_exec(
 /* Time the last query spent routing to posting lists, in nanoseconds. */
 uint64_t prism_query_ctx_last_routing_ns(const PrismQueryCtx *ctx);
 
+/* Memory the query context holds, in bytes: its buffers and whatever its
+ * queries have left allocated. */
+size_t prism_query_ctx_memory(const PrismQueryCtx *ctx);
+
 /*
  * Score a cluster begun with prism_posting_scan_begin_flat or
  * prism_posting_scan_begin_cluster. A flat buffer has no page header, so it

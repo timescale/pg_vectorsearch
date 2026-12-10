@@ -251,6 +251,12 @@ prism_query_ctx_last_routing_ns(const PrismQueryCtx *ctx)
 	return ctx->last_routing_ns;
 }
 
+size_t
+prism_query_ctx_memory(const PrismQueryCtx *ctx)
+{
+	return vs_memctx_tree_size(ctx->memctx);
+}
+
 /* ----------------------------------------------------------------
  * Flat/brute-force query (standalone-only fallback)
  * ---------------------------------------------------------------- */

@@ -22,8 +22,8 @@
  * (0.94 - 0.92 lands a hair below 0.02; 0.99 - 0.97 a hair above). */
 #define BAR_EPS 1e-9
 
-/* +1 when a larger value is better, -1 when smaller is (time, and
- * the slots a lookup walks). */
+/* +1 when a larger value is better, -1 when smaller is (time, the
+ * slots a lookup walks, and memory). */
 static int
 better_sign(const char *unit)
 {
@@ -31,7 +31,7 @@ better_sign(const char *unit)
 		return 1;
 	if (strcmp(unit, "us") == 0 || strcmp(unit, "ns") == 0 ||
 		strcmp(unit, "s") == 0 || strcmp(unit, "ms") == 0 ||
-		strcmp(unit, "slots") == 0)
+		strcmp(unit, "slots") == 0 || strcmp(unit, "bytes") == 0)
 		return -1;
 	return 1;
 }

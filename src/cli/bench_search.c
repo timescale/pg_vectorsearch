@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <getopt.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -679,6 +680,13 @@ cmd_bench_search(CmdContext *ctx)
 				result_ids);
 	}
 
+	/*
+	 * Query memory is first read once the context has served a query, so
+	 * that what it grows by afterwards is what the measured queries leak.
+	 */
+	bool   mem_started = config.warmup > 0;
+	size_t mem_start   = mem_started ? vs_handle_query_memory(handle) : 0;
+
 	/* Timed runs */
 	uint32_t total_queries = nqueries * config.runs;
 	for (uint32_t r = 0; r < config.runs; r++)
@@ -705,6 +713,11 @@ cmd_bench_search(CmdContext *ctx)
 				lat_min = lat_us;
 			if (lat_us > lat_max)
 				lat_max = lat_us;
+			if (!mem_started)
+			{
+				mem_start	= vs_handle_query_memory(handle);
+				mem_started = true;
+			}
 
 			/* Recall (only on first run) */
 			if (r == 0 && gt_neighbors != NULL && count > 0)
@@ -737,7 +750,9 @@ cmd_bench_search(CmdContext *ctx)
 	double avg_route = cmd_ratio(route_sum, (double)total_queries);
 	double qps		 = cmd_ratio(1e6, avg_lat);
 	/* nqueries is non-zero: the run bails above when it is not. */
-	double recall = recall_sum / nqueries;
+	double	recall	   = recall_sum / nqueries;
+	size_t	query_mem  = vs_handle_query_memory(handle);
+	int64_t mem_growth = (int64_t)query_mem - (int64_t)mem_start;
 
 	printf("\nResults:\n");
 	printf("  centroid=%-8s posting=%-8s layout=%-6s mode=%-12s "
@@ -757,6 +772,8 @@ cmd_bench_search(CmdContext *ctx)
 	printf("  Min latency: %.2f us\n", lat_min);
 	printf("  Max latency: %.2f us\n", lat_max);
 	printf("  QPS:         %.0f\n", qps);
+	printf("  Query mem:   %zu bytes\n", query_mem);
+	printf("  Mem growth:  %" PRId64 " bytes\n", mem_growth);
 
 	if (ctx->json_path != NULL)
 	{
@@ -774,6 +791,13 @@ cmd_bench_search(CmdContext *ctx)
 		kv_arr_add_metric(metrics, "1/s", qps, "qps");
 		kv_arr_add_metric(metrics, "us", avg_lat, "avg_lat_us");
 		kv_arr_add_metric(metrics, "us", avg_route, "avg_route_us");
+		kv_arr_add_metric(
+				metrics, "bytes", (double)query_mem, "query_mem_bytes");
+		kv_arr_add_metric(
+				metrics,
+				"bytes",
+				(double)mem_growth,
+				"query_mem_growth_bytes");
 		kv_arr_add_metric(metrics, "s", build_ms / 1000.0, "build_s");
 		if (gt_neighbors != NULL)
 			kv_arr_add_metric(metrics, "ratio", recall, "recall");
