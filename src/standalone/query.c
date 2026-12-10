@@ -210,7 +210,9 @@ exec_paged(
 		bool		   rerank,
 		uint32_t	  *result_ids)
 {
-	VsMemCtx old = vs_memctx_switch(ctx->memctx);
+	/* What a query allocates for itself is released by the next one. */
+	vs_memctx_reset(ctx->arena);
+	VsMemCtx old = vs_memctx_switch(ctx->arena);
 	/*
 	 * No ties: result_ids belongs to the caller and carries no length,
 	 * so the k rows it asked for are the most that may be written. A
