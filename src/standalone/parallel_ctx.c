@@ -134,7 +134,7 @@ vs_pool_worker_trampoline(uint32_t participant_id, void *arg)
 	 * (the worker's per-phase contexts are created under it). Freed when the
 	 * worker returns.
 	 */
-	VsMemCtx wctx = vs_memctx_create(NULL, "vs parallel worker");
+	VsMemCtx wctx = vs_memctx_create_root("vs parallel worker");
 	VsMemCtx prev = vs_memctx_switch(wctx);
 	pcxt->worker_fn(pcxt->seg, pcxt->toc);
 	vs_memctx_switch(prev);

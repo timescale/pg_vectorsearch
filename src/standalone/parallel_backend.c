@@ -729,7 +729,7 @@ prism_pbuild_sort_begin(
 	s->stride	   = (sizeof(uint32_t) + entry_size + 3u) & ~(size_t)3u;
 	s->sh		   = (PrismSortShared *)region;
 	s->participant = participant;
-	s->arena	   = vs_memctx_create(NULL, "vs_sort");
+	s->arena	   = vs_memctx_create_root("vs_sort");
 	return s;
 }
 
