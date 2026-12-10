@@ -741,6 +741,124 @@ TEST(paged_serial_repeatable)
 	prism_index_destroy(b);
 }
 
+/*
+ * A query that outgrows the candidate buffer leaves the context usable:
+ * later queries answer as a fresh context does.
+ */
+TEST(paged_query_state_survives_buffer_growth)
+{
+	const uint32_t	 dim = 32, nvecs = 1500, ndup = 300, nprobe = 16;
+	float			*vecs	= make_vectors(nvecs, dim, 29);
+	PrismIndexConfig config = {
+			.nlist		   = nprobe,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.nworkers	   = 0,
+	};
+
+	/* Rows the estimates cannot tell apart all stay candidates. */
+	for (uint32_t i = 1; i < ndup; i++)
+		memcpy(vecs + (size_t)i * dim, vecs, (size_t)dim * sizeof(float));
+
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build");
+
+	PrismQueryCtx *reused = prism_query_ctx_create(idx, 1, nprobe);
+	const uint32_t rows[] = {ndup + 7, 0, ndup + 7, ndup + 300, 0, 1400};
+
+	for (size_t q = 0; q < sizeof(rows) / sizeof(rows[0]); q++)
+	{
+		const float	  *query	 = vecs + (size_t)rows[q] * dim;
+		PrismQueryCtx *fresh	 = prism_query_ctx_create(idx, 1, nprobe);
+		uint32_t	   id_reused = UINT32_MAX, id_fresh = UINT32_MAX;
+
+		uint32_t n_reused = prism_query_exec(
+				reused,
+				query,
+				1,
+				nprobe,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				&id_reused);
+		uint32_t n_fresh = prism_query_exec(
+				fresh,
+				query,
+				1,
+				nprobe,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				&id_fresh);
+
+		ASSERT_EQ(1u, n_reused, "one result");
+		ASSERT_EQ(n_fresh, n_reused, "same result count");
+		ASSERT_EQ(id_fresh, id_reused, "same nearest row");
+		prism_query_ctx_destroy(fresh);
+	}
+
+	prism_query_ctx_destroy(reused);
+	prism_index_destroy(idx);
+}
+
+/* Bytes allocated in a context and in everything below it. */
+static size_t
+memctx_tree_allocated(VsMemCtx ctx)
+{
+	size_t total = vs_memctx_total_allocated(ctx);
+
+	for (VsMemCtx child = ctx->first_child; child != NULL;
+		 child			= child->next_sibling)
+		 total += memctx_tree_allocated(child);
+	return total;
+}
+
+/* A query context holds no more after a repeated query than before it. */
+TEST(paged_query_retains_no_memory)
+{
+	const uint32_t	 dim = 32, nvecs = 1500, nprobe = 16, k = 10;
+	float			*vecs	= make_vectors(nvecs, dim, 31);
+	PrismIndexConfig config = {
+			.nlist		   = nprobe,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+			.nworkers	   = 0,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build");
+
+	VsMemCtx	   owner  = vs_memctx_create(NULL, "query owner");
+	VsMemCtx	   caller = vs_memctx_switch(owner);
+	PrismQueryCtx *ctx	  = prism_query_ctx_create(idx, k, nprobe);
+	vs_memctx_switch(caller);
+	ASSERT_NOT_NULL(ctx, "query context");
+
+	uint32_t ids[10];
+	size_t	 warm = 0;
+
+	for (int q = 0; q < 20; q++)
+	{
+		uint32_t n = prism_query_exec(
+				ctx, vecs, k, nprobe, VS_DISTANCE_MODE_ASYMMETRIC, true, ids);
+		ASSERT_EQ(k, n, "k results");
+
+		if (q == 2)
+			warm = memctx_tree_allocated(owner);
+		else if (q > 2)
+			ASSERT_EQ(
+					warm,
+					memctx_tree_allocated(owner),
+					"no growth after warm-up");
+	}
+	ASSERT_TRUE(warm > 0, "the owner sees the query context");
+
+	prism_query_ctx_destroy(ctx);
+	vs_memctx_delete(owner);
+	prism_index_destroy(idx);
+}
+
 TEST(paged_rejects_invalid_fan_out)
 {
 	float			*vecs	= make_vectors(64, 16, 11);

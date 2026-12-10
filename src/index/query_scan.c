@@ -551,12 +551,18 @@ extract_candidates(PrismQueryState *qs, uint32_t cap)
 		if (want < qs->topk.cand_count)
 			want = qs->topk.cand_count;
 		qs->cand_cap = want;
-		qs->candidates =
-				vs_realloc(qs->candidates, qs->cand_cap * sizeof(VsTopKEntry));
-		qs->result_order =
-				vs_realloc(qs->result_order, qs->cand_cap * sizeof(uint32_t));
-		qs->result_dists =
-				vs_realloc(qs->result_dists, qs->cand_cap * sizeof(Distance));
+
+		/* The buffers outlive the query, whose context the caller may
+		 * reset. Their contents are rewritten below. */
+		VsMemCtx caller_ctx = vs_memctx_switch(qs->memctx);
+
+		vs_free(qs->candidates);
+		vs_free(qs->result_order);
+		vs_free(qs->result_dists);
+		qs->candidates	 = vs_alloc(qs->cand_cap * sizeof(VsTopKEntry));
+		qs->result_order = vs_alloc(qs->cand_cap * sizeof(uint32_t));
+		qs->result_dists = vs_alloc(qs->cand_cap * sizeof(Distance));
+		vs_memctx_switch(caller_ctx);
 	}
 
 	uint32_t ncands;
