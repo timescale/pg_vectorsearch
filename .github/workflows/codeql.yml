@@ -41,7 +41,16 @@ jobs:
     name: CodeQL (${{ matrix.language }})
     # Set repository variable CODE_SCANNING_ENABLED=true to enable
     if: vars.CODE_SCANNING_ENABLED == 'true'
-    runs-on: ubuntu-26.04
+    # Forks and fork PRs use GitHub-hosted runners, as does a leg with no
+    # fleet.
+    runs-on: >-
+      ${{ matrix.fleet &&
+          github.repository_owner == 'timescale' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name ==
+           github.repository) &&
+          format('runs-on/fleet={0}/env=ue1', matrix.fleet) ||
+          matrix.runner }}
 
     # C is analyzed from a real build so the extension, the generated
     # headers and the PostgreSQL macros are all resolved. Workflows and
@@ -51,10 +60,16 @@ jobs:
       matrix:
         include:
           - language: c-cpp
+            fleet: linux-8cpu-x64
+            runner: ubuntu-26.04
             build-mode: manual
           - language: actions
+            fleet: linux-2cpu-x64
+            runner: ubuntu-26.04
             build-mode: none
           - language: python
+            fleet: linux-2cpu-x64
+            runner: ubuntu-26.04
             build-mode: none
 
     permissions:
@@ -63,6 +78,9 @@ jobs:
       contents: read          # Required to checkout repository
 
     steps:
+      - uses: runs-on/action@13fbb6a39310a0dac9ab4716da2c4e74a3326dfc # v2.7.0
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
