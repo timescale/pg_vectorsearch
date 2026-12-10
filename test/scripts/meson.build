@@ -23,6 +23,14 @@ if git_prog.found() and python_prog.found()
   )
 endif
 
+if python_prog.found()
+  test('test_scrub_test_logs', python_prog,
+    args: [files('test_scrub_test_logs.py')],
+    timeout: 120,
+    suite: 'scripts',
+  )
+endif
+
 if bash_prog.found() and git_prog.found() and python_prog.found()
   script_tests = run_command(
     python_prog,

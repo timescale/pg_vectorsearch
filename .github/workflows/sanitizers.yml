@@ -73,8 +73,15 @@ jobs:
           PG_CONFIG: ${{ steps.pg.outputs.pg-config }}
         run: ./scripts/ci/sanitizers.sh address
 
-      - name: Upload test logs
+      # The logs record the runner's environment, which can hold
+      # credentials. The upload runs only once it is removed.
+      - name: Drop the environment from the test logs
+        id: scrub
         if: always()
+        run: python3 scripts/ci/scrub-test-logs.py builddir-san-address/meson-logs
+
+      - name: Upload test logs
+        if: always() && steps.scrub.outcome == 'success'
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4
         with:
           name: test-logs-asan
@@ -120,8 +127,15 @@ jobs:
           PG_CONFIG: ${{ steps.pg.outputs.pg-config }}
         run: ./scripts/ci/sanitizers.sh undefined
 
-      - name: Upload test logs
+      # The logs record the runner's environment, which can hold
+      # credentials. The upload runs only once it is removed.
+      - name: Drop the environment from the test logs
+        id: scrub
         if: always()
+        run: python3 scripts/ci/scrub-test-logs.py builddir-san-undefined/meson-logs
+
+      - name: Upload test logs
+        if: always() && steps.scrub.outcome == 'success'
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4
         with:
           name: test-logs-ubsan
