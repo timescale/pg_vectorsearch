@@ -21,6 +21,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "core/log.h"
 #include "core/memory.h"
@@ -44,32 +45,50 @@ typedef struct VsIdSet
 } VsIdSet;
 
 /*
- * Size for up to `expected` distinct ids at a load factor of at most
- * one half. The set neither resizes nor tracks its population:
- * inserting more than nslots distinct ids would probe forever, so the
- * caller's bound must hold. Populations needing more than the 2^31
- * slot ceiling (2^30 ids -- a 24+ GB candidate buffer upstream) are
- * rejected outright rather than proceeding undersized.
+ * Slots a set of up to `expected` distinct ids needs: a power of two
+ * that keeps the load factor at one half or less. Populations needing
+ * more than the 2^31 slot ceiling (2^30 ids -- a 24+ GB candidate buffer
+ * upstream) are rejected outright rather than proceeding undersized.
  */
-static inline void
-vs_idset_init(VsIdSet *set, uint32_t expected)
+static inline uint32_t
+vs_idset_slots_for(uint32_t expected)
 {
 	uint64_t want	= (uint64_t)expected * 2;
 	uint32_t nslots = 2;
-	uint32_t bits	= 1;
 
 	if (expected > (1u << 30))
 		vs_error("id set population %u exceeds the slot ceiling", expected);
 
 	while ((uint64_t)nslots < want)
-	{
 		nslots <<= 1;
-		bits++;
-	}
-	set->slots	  = vs_alloc0(nslots * sizeof(uint64_t));
+	return nslots;
+}
+
+/*
+ * Make an empty set over the caller's `slots`, which the caller keeps
+ * and may hand to a later set. `nslots` comes from vs_idset_slots_for.
+ * The set neither resizes nor tracks its population: inserting more
+ * than nslots distinct ids would probe forever, so the caller's bound
+ * must hold.
+ */
+static inline void
+vs_idset_init_slots(VsIdSet *set, uint64_t *slots, uint32_t nslots)
+{
+	memset(slots, 0, (size_t)nslots * sizeof(uint64_t));
+	set->slots	  = slots;
 	set->mask	  = nslots - 1;
-	set->shift	  = 64 - bits;
+	set->shift	  = 64 - (uint32_t)__builtin_ctz(nslots);
 	set->has_zero = false;
+}
+
+/* Make an empty set for up to `expected` distinct ids. */
+static inline void
+vs_idset_init(VsIdSet *set, uint32_t expected)
+{
+	uint32_t nslots = vs_idset_slots_for(expected);
+
+	vs_idset_init_slots(
+			set, vs_alloc((size_t)nslots * sizeof(uint64_t)), nslots);
 }
 
 /*
@@ -96,6 +115,7 @@ vs_idset_test_add(VsIdSet *set, uint64_t id)
 	return true;
 }
 
+/* Free a set made by vs_idset_init. */
 static inline void
 vs_idset_cleanup(VsIdSet *set)
 {

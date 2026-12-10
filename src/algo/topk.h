@@ -105,6 +105,11 @@ typedef struct VsTopK
 	uint32_t *ub_slot;	 /* map slot per heap position */
 	uint32_t  map_mask;	 /* map slots - 1 */
 	uint32_t  map_shift; /* 64 - log2(map slots) */
+
+	/* Slots of the id set an extract removes duplicates with, kept from
+	 * one extract to the next. */
+	uint64_t *dedup_slots;
+	uint32_t  dedup_nslots;
 } VsTopK;
 
 /* ----------------------------------------------------------------
