@@ -288,6 +288,14 @@ runs:
     --dim 1024 --nlist 5000 --nprobe 5000 --centroid-fmt rabitq
 ```
 
+The report also gives the memory the query context holds after the
+measured queries, and how much that grew since the warmup (or since the
+first query when there is no warmup). The first catches an oversized
+allocation. The second is 0 when queries release what they allocate, and
+grows with the number of queries when they leak. Both count the blocks the
+standalone arena allocator holds, so they repeat exactly from run to run,
+where peak RSS is set by the index build.
+
 `bench idset` times the id set the candidate extract deduplicates with,
 and reports the longest run of occupied slots, the most slots a lookup
 walks:

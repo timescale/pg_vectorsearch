@@ -114,6 +114,10 @@ uint32_t vs_handle_query(
 /* Time the last query spent routing to posting lists, in nanoseconds. */
 uint64_t vs_handle_last_routing_ns(const VsHandle *handle);
 
+/* Memory the handle's query context holds, in bytes. The index itself is
+ * not counted. */
+size_t vs_handle_query_memory(const VsHandle *handle);
+
 /*
  * Free the index and all associated memory.
  */

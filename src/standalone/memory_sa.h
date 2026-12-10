@@ -86,6 +86,12 @@ void	 vs_memctx_reset(VsMemCtx ctx);
 VsMemCtx vs_memctx_switch(VsMemCtx ctx);
 size_t	 vs_memctx_total_allocated(VsMemCtx ctx);
 
+/* Bytes the context and all its descendants hold from the system: the sum
+ * of their block sizes, whether or not the blocks are in use. Unlike
+ * vs_memctx_total_allocated, a reset lowers it only by the blocks it
+ * frees. Walks the tree, so it is for reporting, not for hot paths. */
+size_t vs_memctx_tree_size(VsMemCtx ctx);
+
 /* Register a callback to be called when context is reset or deleted.
  * The callback is allocated from the context itself, so no cleanup needed.
  * Like PostgreSQL's MemoryContextRegisterResetCallback(). */

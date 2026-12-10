@@ -1593,6 +1593,96 @@ TEST(routing_time_flat)
 	check_routing_time(result, "flat");
 }
 
+static VsHandle *
+create_memory_handle(
+		const float *vecs,
+		uint32_t	 nvecs,
+		uint32_t	 dim,
+		const char	*posting_fmt,
+		uint32_t	 max_nprobe)
+{
+	return vs_handle_create_from_array(
+			vecs,
+			nvecs,
+			dim,
+			2000,
+			0,
+			"euclidean",
+			"rabitq",
+			posting_fmt,
+			0,
+			0,
+			0.0,
+			0.0,
+			false,
+			NULL,
+			0,
+			10,
+			max_nprobe,
+			NULL);
+}
+
+/* A handle reports the memory its query context holds, which repeated
+ * queries do not grow. */
+static void
+check_query_memory(VsTestResult *result, const char *posting_fmt)
+{
+	uint32_t dim = 16, nvecs = 4000;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	ASSERT_EQ(0, vs_handle_query_memory(NULL), "no handle");
+
+	VsHandle *handle = create_memory_handle(vecs, nvecs, dim, posting_fmt, 5);
+	ASSERT_NOT_NULL(handle, "create should succeed");
+	size_t created = vs_handle_query_memory(handle);
+	ASSERT_TRUE(created > 0, "the context holds memory before any query");
+
+	/* Once warm, a repeated query leaves the figure where it was. */
+	uint32_t result_ids[10];
+	size_t	 warm = 0;
+
+	for (int q = 0; q < 10; q++)
+	{
+		vs_handle_query(handle, vecs, 10, 5, "asymmetric", true, result_ids);
+		if (q == 2)
+			warm = vs_handle_query_memory(handle);
+		else if (q > 2)
+			ASSERT_EQ(warm, vs_handle_query_memory(handle), "no growth");
+	}
+
+	vs_handle_destroy(handle);
+}
+
+TEST(query_memory_paged)
+{
+	check_query_memory(result, "pages");
+}
+
+TEST(query_memory_flat)
+{
+	check_query_memory(result, "flat");
+}
+
+/* The paged query state sizes its buffers by max_nprobe in a child of
+ * the query context, which the figure includes. */
+TEST(query_memory_counts_query_state)
+{
+	uint32_t dim = 16, nvecs = 4000;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	VsHandle *small = create_memory_handle(vecs, nvecs, dim, "pages", 1);
+	VsHandle *large = create_memory_handle(vecs, nvecs, dim, "pages", 2000);
+	ASSERT_NOT_NULL(small, "create should succeed");
+	ASSERT_NOT_NULL(large, "create should succeed");
+
+	ASSERT_TRUE(
+			vs_handle_query_memory(large) > vs_handle_query_memory(small),
+			"a larger max_nprobe holds more");
+
+	vs_handle_destroy(small);
+	vs_handle_destroy(large);
+}
+
 TEST(bindings_query_above_default_limits)
 {
 	uint32_t dim = 16, nvecs = 2000, k = 150;

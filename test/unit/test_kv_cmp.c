@@ -141,6 +141,32 @@ TEST(zero_base_improvement_ok)
 	ASSERT_EQ(KV_CMP_OK, r.kind, "improvement from zero is ok");
 }
 
+TEST(bytes_higher_is_worse)
+{
+	KvCmp r;
+
+	kv_cmp_values("bytes", S(1000, 0, 0), S(1400, 0, 0), &r);
+	ASSERT_EQ(KV_CMP_FAIL, r.kind, "40% more memory fails");
+	ASSERT_TRUE(r.worse, "worse");
+	kv_cmp_values("bytes", S(1000, 0, 0), S(600, 0, 0), &r);
+	ASSERT_EQ(KV_CMP_OK, r.kind, "less memory is ok");
+}
+
+/* Memory growth over a run is zero on a healthy build and has no noise. */
+TEST(bytes_zero_base)
+{
+	KvCmp r;
+
+	kv_cmp_values("bytes", S(0, 0, 0), S(0, 0, 0), &r);
+	ASSERT_EQ(KV_CMP_OK, r.kind, "no growth on either side is ok");
+	ASSERT_TRUE(!r.worse, "not worse");
+	kv_cmp_values("bytes", S(0, 0, 0), S(4096, 0, 0), &r);
+	ASSERT_EQ(KV_CMP_FAIL, r.kind, "growth from none fails");
+	ASSERT_TRUE(r.worse, "worse");
+	kv_cmp_values("bytes", S(4096, 0, 0), S(0, 0, 0), &r);
+	ASSERT_EQ(KV_CMP_OK, r.kind, "growth gone is ok");
+}
+
 TEST(slots_higher_is_worse)
 {
 	KvCmp r;
