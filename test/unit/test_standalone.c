@@ -1193,6 +1193,68 @@ TEST(null_and_zero_query_cosine_fastscan)
 	check_null_and_zero_query(result, DISTANCE_COSINE, 16);
 }
 
+/* A query's statistics count the lists it scanned and what it read from
+ * them, and start again with each query. */
+TEST(query_stats_count_one_query)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	/* The build may make more lists than it was asked for. */
+	nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	for (uint32_t q = 0; q < 2; q++)
+	{
+		PrismQueryStats stats = {0};
+
+		prism_query_execute(
+				&qs,
+				vecs + (size_t)q * dim,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				&stats);
+		ASSERT_EQ(nlist, stats.clusters_scanned, "every list is scanned");
+		ASSERT_EQ(
+				nvecs, stats.posting_entries_scanned, "and every vector once");
+		ASSERT_TRUE(
+				stats.posting_pages_read >= nlist,
+				"from at least a page per list");
+		ASSERT_EQ(0u, stats.posting_pages_skipped, "none of them skipped");
+		ASSERT_TRUE(
+				stats.max_contrib_rank < nlist,
+				"results come from a scanned list");
+	}
+
+	PrismQueryStats stats = {0};
+
+	prism_query_execute(
+			&qs, vecs, k, 2, VS_DISTANCE_MODE_ASYMMETRIC, true, false, &stats);
+	ASSERT_EQ(2u, stats.clusters_scanned, "a narrower probe scans fewer");
+	ASSERT_TRUE(
+			stats.posting_entries_scanned < nvecs,
+			"and reads only their vectors");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 /*
  * The spilled-reference buffer has a byte budget. A routed cluster past it
  * keeps no reference and is gathered again when scanned, which must give

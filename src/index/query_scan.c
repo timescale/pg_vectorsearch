@@ -356,6 +356,21 @@ cmp_probe_order(const void *a, const void *b)
 	return 0;
 }
 
+/* How far a query's posting scan has come, summed over its scan_clusters
+ * calls. */
+typedef struct ScanProgress
+{
+	uint32_t ranks_passed; /* probe-order positions, scanned or skipped */
+	uint32_t lists_scanned;
+	uint32_t pages_read;
+	uint32_t pages_skipped;
+	uint32_t entries_scanned;
+} ScanProgress;
+
+/*
+ * Scan the best scan_limit of the routed clusters into the top-k and add
+ * the work to progress.
+ */
 static void
 scan_clusters(
 		PrismQueryState			  *qs,
@@ -364,7 +379,7 @@ scan_clusters(
 		uint32_t				   scan_limit,
 		VsDistanceMode			   mode,
 		VsTopK					  *topk,
-		PrismQueryStats			  *stats)
+		ScanProgress			  *progress)
 {
 	const PrismIndexBase *idx = qs->index;
 	Dimension			  dim = idx->dim;
@@ -484,11 +499,6 @@ scan_clusters(
 		n_scan = scan_limit;
 	}
 
-	uint32_t total_pages   = 0;
-	uint32_t total_skipped = 0;
-	uint32_t total_entries = 0;
-	uint32_t scanned	   = 0;
-
 	for (uint32_t r = 0; r < n_scan; r++)
 	{
 		uint32_t	j  = order ? order[r] : r;
@@ -497,10 +507,10 @@ scan_clusters(
 			continue;
 
 		/* Diagnostic: stamp candidates inserted while scanning this cluster
-		 * with its scan rank r (the position in the exact-re-ranked probe
+		 * with its scan rank (the position in the exact-re-ranked probe
 		 * order, not the beam index j), so the deepest contributing rank
 		 * measures how many probed clusters the query actually needed. */
-		topk->cur_src = r;
+		topk->cur_src = progress->ranks_passed + r;
 
 		if (order != NULL && j < qs->probe_refs_cap)
 			prism_posting_scan_begin_cluster_at(
@@ -522,22 +532,15 @@ scan_clusters(
 				&qs->cluster_qs, qs->pt_query, pt_cent, dim, mode);
 
 		prism_posting_scan_cluster(&qs->pscan, topk);
-		total_pages += qs->pscan.pages_read;
-		total_skipped += qs->pscan.pages_skipped;
-		total_entries += qs->pscan.entries_scanned;
+		progress->pages_read += qs->pscan.pages_read;
+		progress->pages_skipped += qs->pscan.pages_skipped;
+		progress->entries_scanned += qs->pscan.entries_scanned;
 		prism_posting_scan_end_cluster(&qs->pscan);
-		scanned++;
+		progress->lists_scanned++;
 	}
 
+	progress->ranks_passed += n_scan;
 	qs->pscan.storage = NULL;
-
-	if (stats != NULL)
-	{
-		stats->clusters_scanned		   = scanned;
-		stats->posting_pages_read	   = total_pages;
-		stats->posting_pages_skipped   = total_skipped;
-		stats->posting_entries_scanned = total_entries;
-	}
 }
 
 static uint32_t
@@ -740,8 +743,16 @@ prism_query_execute(
 	 */
 	VS_INJECTION_POINT("prism-scan-routed");
 
+	ScanProgress progress = {0};
+
 	scan_clusters(
-			qs, qs->beam_results, ncentroids, nprobe, mode, &qs->topk, stats);
+			qs,
+			qs->beam_results,
+			ncentroids,
+			nprobe,
+			mode,
+			&qs->topk,
+			&progress);
 
 	/* Rerank-pool cap: the first `pool` candidates by approximate
 	 * distance are the most promising; see prism_query_set_rerank_pool.
@@ -837,13 +848,16 @@ prism_query_execute(
 
 	if (stats != NULL)
 	{
-		/* clusters_scanned is set by scan_clusters (actual count). */
-		stats->max_contrib_rank	   = max_rank;
-		stats->centroid_pages_read = beam_stats.pages_read;
-		stats->centroid_ns		   = t1 - t0;
-		stats->posting_ns		   = t2 - t1;
-		stats->rerank_ns		   = t3 - t2;
-		stats->rotation_ns		   = beam_stats.rotation_ns;
+		stats->clusters_scanned		   = progress.lists_scanned;
+		stats->posting_pages_read	   = progress.pages_read;
+		stats->posting_pages_skipped   = progress.pages_skipped;
+		stats->posting_entries_scanned = progress.entries_scanned;
+		stats->max_contrib_rank		   = max_rank;
+		stats->centroid_pages_read	   = beam_stats.pages_read;
+		stats->centroid_ns			   = t1 - t0;
+		stats->posting_ns			   = t2 - t1;
+		stats->rerank_ns			   = t3 - t2;
+		stats->rotation_ns			   = beam_stats.rotation_ns;
 	}
 
 	return qs->nresults;
