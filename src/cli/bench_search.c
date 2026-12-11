@@ -47,6 +47,7 @@
 #define DEFAULT_QUERIES 100
 #define DEFAULT_RUNS	5
 #define DEFAULT_WARMUP	100
+#define DEFAULT_VECTORS 10000
 
 /* ----------------------------------------------------------------
  * Configuration
@@ -67,6 +68,8 @@ typedef struct
 	double		soar_lambda;
 	double		boundary_epsilon;
 	const char *hdf5_path;
+	const char *data; /* synthetic data: gaussian or clustered */
+	uint32_t	vectors;
 	const char *metric;
 	const char *centroid_fmt;
 	const char *posting_fmt;
@@ -174,6 +177,219 @@ generate_gaussian_vectors(uint32_t nvecs, uint32_t dim)
 	return data;
 }
 
+/* Uniform in [0, 1). */
+static float
+rand_uniform(void)
+{
+	return (float)(cmd_rand(&g_rng) >> 8) / (float)(1u << 24);
+}
+
+/*
+ * A mixture of clusters that gives queries a spread of difficulty, which
+ * isotropic Gaussian data does not have. Clusters differ in size and
+ * spread and are grouped around shared parents, and the variance of each
+ * component falls with its position, as it does in learned embeddings.
+ */
+typedef struct ClusteredData
+{
+	uint32_t dim;
+	uint32_t nclusters;
+	float	*centers; /* nclusters x dim */
+	float	*spread;  /* per cluster */
+	float	*weight;  /* cumulative share of the points, per cluster */
+	float	*scale;	  /* per component */
+} ClusteredData;
+
+#define CLUSTERED_POINTS_PER_CLUSTER 200
+#define CLUSTERED_PARENT_FANOUT		 8
+#define CLUSTERED_BETWEEN_SHARE		 0.25f
+
+static void
+clustered_data_init(ClusteredData *cd, uint32_t nvecs, uint32_t dim)
+{
+	uint32_t nclusters = nvecs / CLUSTERED_POINTS_PER_CLUSTER;
+
+	if (nclusters < CLUSTERED_PARENT_FANOUT)
+		nclusters = CLUSTERED_PARENT_FANOUT;
+
+	uint32_t nparents = (nclusters + CLUSTERED_PARENT_FANOUT - 1) /
+						CLUSTERED_PARENT_FANOUT;
+	float *parents = malloc((size_t)nparents * dim * sizeof(float));
+
+	cd->dim		  = dim;
+	cd->nclusters = nclusters;
+	cd->centers	  = malloc((size_t)nclusters * dim * sizeof(float));
+	cd->spread	  = malloc(nclusters * sizeof(float));
+	cd->weight	  = malloc(nclusters * sizeof(float));
+	cd->scale	  = malloc(dim * sizeof(float));
+
+	for (uint32_t d = 0; d < dim; d++)
+		cd->scale[d] = 1.0f / sqrtf(1.0f + (float)d / 16.0f);
+
+	for (uint32_t p = 0; p < nparents; p++)
+		for (uint32_t d = 0; d < dim; d++)
+			parents[(size_t)p * dim + d] = rand_normal() * cd->scale[d];
+
+	float total = 0.0f;
+	for (uint32_t c = 0; c < nclusters; c++)
+	{
+		const float *parent = parents +
+							  (size_t)(c / CLUSTERED_PARENT_FANOUT) * dim;
+		float *center = cd->centers + (size_t)c * dim;
+
+		for (uint32_t d = 0; d < dim; d++)
+			center[d] = parent[d] + 0.6f * rand_normal() * cd->scale[d];
+
+		/* Spread from 0.25 to 1.0, sizes over a 16-fold range. */
+		cd->spread[c] = 0.25f * powf(4.0f, rand_uniform());
+		total += powf(16.0f, rand_uniform());
+		cd->weight[c] = total;
+	}
+	for (uint32_t c = 0; c < nclusters; c++)
+		cd->weight[c] /= total;
+
+	free(parents);
+}
+
+static void
+clustered_data_free(ClusteredData *cd)
+{
+	free(cd->centers);
+	free(cd->spread);
+	free(cd->weight);
+	free(cd->scale);
+}
+
+static uint32_t
+clustered_pick(const ClusteredData *cd)
+{
+	float	 u	= rand_uniform();
+	uint32_t lo = 0;
+	uint32_t hi = cd->nclusters - 1;
+
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (cd->weight[mid] < u)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static void
+clustered_point(const ClusteredData *cd, uint32_t cluster, float *out)
+{
+	const float *center = cd->centers + (size_t)cluster * cd->dim;
+
+	for (uint32_t d = 0; d < cd->dim; d++)
+		out[d] = center[d] +
+				 cd->spread[cluster] * rand_normal() * cd->scale[d];
+}
+
+static float *
+generate_clustered_vectors(const ClusteredData *cd, uint32_t nvecs)
+{
+	float *data = malloc((size_t)nvecs * cd->dim * sizeof(float));
+
+	for (uint32_t i = 0; i < nvecs; i++)
+		clustered_point(cd, clustered_pick(cd), data + (size_t)i * cd->dim);
+	return data;
+}
+
+/*
+ * Queries from the same mixture. A share of them falls between two
+ * clusters of one parent, where neighbours are spread over more lists.
+ */
+static float *
+generate_clustered_queries(const ClusteredData *cd, uint32_t nqueries)
+{
+	uint32_t dim   = cd->dim;
+	float	*data  = malloc((size_t)nqueries * dim * sizeof(float));
+	float	*other = malloc(dim * sizeof(float));
+
+	for (uint32_t i = 0; i < nqueries; i++)
+	{
+		float	*q = data + (size_t)i * dim;
+		uint32_t c = clustered_pick(cd);
+
+		clustered_point(cd, c, q);
+		if (rand_uniform() < CLUSTERED_BETWEEN_SHARE)
+		{
+			uint32_t first	 = c - c % CLUSTERED_PARENT_FANOUT;
+			uint32_t sibling = first +
+							   cmd_rand(&g_rng) % CLUSTERED_PARENT_FANOUT;
+			float t = 0.3f + 0.4f * rand_uniform();
+
+			if (sibling >= cd->nclusters)
+				sibling = first;
+			clustered_point(cd, sibling, other);
+			for (uint32_t d = 0; d < dim; d++)
+				q[d] = t * q[d] + (1.0f - t) * other[d];
+		}
+	}
+	free(other);
+	return data;
+}
+
+/*
+ * Exact k nearest neighbours of each query by squared L2 distance, as
+ * nqueries x k ids. Rows of `vecs` are numbered from zero, which is how
+ * an index built from an array numbers them.
+ */
+static int64_t *
+brute_force_neighbors(
+		const float *vecs,
+		uint32_t	 nvecs,
+		const float *queries,
+		uint32_t	 nqueries,
+		uint32_t	 dim,
+		uint32_t	 k)
+{
+	int64_t *ids   = malloc((size_t)nqueries * k * sizeof(int64_t));
+	float	*dists = malloc(k * sizeof(float));
+
+	for (uint32_t q = 0; q < nqueries; q++)
+	{
+		const float *qv	   = queries + (size_t)q * dim;
+		int64_t		*qids  = ids + (size_t)q * k;
+		uint32_t	 found = 0;
+
+		for (uint32_t i = 0; i < nvecs; i++)
+		{
+			const float *v	  = vecs + (size_t)i * dim;
+			float		 dist = 0.0f;
+
+			for (uint32_t d = 0; d < dim; d++)
+			{
+				float diff = qv[d] - v[d];
+
+				dist += diff * diff;
+			}
+			if (found == k && dist >= dists[k - 1])
+				continue;
+
+			/* Insert into the sorted prefix, dropping the worst if full. */
+			uint32_t pos = found < k ? found++ : k - 1;
+
+			while (pos > 0 && dists[pos - 1] > dist)
+			{
+				dists[pos] = dists[pos - 1];
+				qids[pos]  = qids[pos - 1];
+				pos--;
+			}
+			dists[pos] = dist;
+			qids[pos]  = (int64_t)i;
+		}
+		for (uint32_t i = found; i < k; i++)
+			qids[i] = -1;
+	}
+	free(dists);
+	return ids;
+}
+
 /* ----------------------------------------------------------------
  * Usage
  * ---------------------------------------------------------------- */
@@ -193,6 +409,10 @@ print_usage(CmdContext *ctx)
 	printf("  -k <int>           Top-k (default: %d)\n", DEFAULT_K);
 	printf("  --queries <int>    Query count (default: %d)\n",
 		   DEFAULT_QUERIES);
+	printf("  --data <str>       Synthetic data: gaussian, clustered "
+		   "(default: gaussian)\n");
+	printf("  --vectors <int>    Synthetic vector count (default: %d)\n",
+		   DEFAULT_VECTORS);
 	printf("  --runs <int>       Runs per query (default: %d)\n",
 		   DEFAULT_RUNS);
 	printf("  --centroid-fmt <s> float32, float16, rabitq "
@@ -261,6 +481,8 @@ cmd_bench_search(CmdContext *ctx)
 			.queries				  = DEFAULT_QUERIES,
 			.runs					  = DEFAULT_RUNS,
 			.warmup					  = DEFAULT_WARMUP,
+			.data					  = "gaussian",
+			.vectors				  = DEFAULT_VECTORS,
 			.metric					  = "euclidean",
 			.centroid_fmt			  = "float32",
 			.posting_fmt			  = "rabitq",
@@ -294,6 +516,8 @@ cmd_bench_search(CmdContext *ctx)
 			{"boundary-epsilon", required_argument, 0, 'B'},
 			{"soar-lambda", required_argument, 0, 'S'},
 			{"workers", required_argument, 0, 'w'},
+			{"data", required_argument, 0, 'D'},
+			{"vectors", required_argument, 0, 'V'},
 			{"help", no_argument, 0, 'h'},
 			{0, 0, 0, 0},
 	};
@@ -311,6 +535,24 @@ cmd_bench_search(CmdContext *ctx)
 		{
 		case 'd':
 			config.dim = (uint32_t)atoi(optarg);
+			break;
+		case 'D':
+			if (strcmp(optarg, "gaussian") != 0 &&
+				strcmp(optarg, "clustered") != 0)
+			{
+				fprintf(stderr,
+						"Error: --data must be gaussian or clustered\n");
+				return 1;
+			}
+			config.data = optarg;
+			break;
+		case 'V':
+			config.vectors = (uint32_t)atoi(optarg);
+			if (config.vectors == 0)
+			{
+				fprintf(stderr, "Error: --vectors must be positive\n");
+				return 1;
+			}
 			break;
 		case 'n':
 			config.nlist = (uint32_t)atoi(optarg);
@@ -541,12 +783,33 @@ cmd_bench_search(CmdContext *ctx)
 #endif
 	{
 		/* Synthetic vectors */
-		g_rng			  = 42;
-		uint32_t nvecs	  = 10000;
-		nqueries		  = config.queries;
-		float *train_vecs = generate_gaussian_vectors(nvecs, config.dim);
-		query_vecs		  = generate_gaussian_vectors(nqueries, config.dim);
-		printf("Synthetic: %u x %u (L2)\n", nvecs, config.dim);
+		g_rng		   = 42;
+		uint32_t nvecs = config.vectors;
+		float	*train_vecs;
+		nqueries = config.queries;
+		if (strcmp(config.data, "clustered") == 0)
+		{
+			ClusteredData cd;
+
+			clustered_data_init(&cd, nvecs, config.dim);
+			train_vecs = generate_clustered_vectors(&cd, nvecs);
+			query_vecs = generate_clustered_queries(&cd, nqueries);
+			clustered_data_free(&cd);
+		}
+		else
+		{
+			train_vecs = generate_gaussian_vectors(nvecs, config.dim);
+			query_vecs = generate_gaussian_vectors(nqueries, config.dim);
+		}
+		printf("Synthetic %s: %u x %u (L2)\n", config.data, nvecs, config.dim);
+
+		/* The exact neighbours are by L2 distance. */
+		if (strcmp(config.metric, "euclidean") == 0)
+		{
+			gt_k		 = config.k < nvecs ? config.k : nvecs;
+			gt_neighbors = brute_force_neighbors(
+					train_vecs, nvecs, query_vecs, nqueries, config.dim, gt_k);
+		}
 
 		printf("Building index (nlist=%u, centroid=%s, "
 			   "posting=%s, layout=%s)...\n",
@@ -582,6 +845,7 @@ cmd_bench_search(CmdContext *ctx)
 		{
 			fprintf(stderr, "Error: index build failed\n");
 			free(query_vecs);
+			free(gt_neighbors);
 			return 1;
 		}
 
