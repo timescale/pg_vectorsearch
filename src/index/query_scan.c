@@ -339,6 +339,52 @@ prism_query_routed_clusters(
 	return n_route;
 }
 
+/* Adaptive probing (prism.adaptive_probing); see query_scan.h. */
+static bool	  g_adaptive_probing		  = false;
+static double g_adaptive_probing_patience = 2.0;
+
+/*
+ * Fewest lists an adaptive scan lets pass without improving the top-k
+ * before it stops: this many, or one in PRISM_ADAPTIVE_MIN_DIVISOR of
+ * nprobe where that is more. Useful lists often follow a run of useless
+ * ones, and the run grows with the depth a query is allowed to reach.
+ */
+#define PRISM_ADAPTIVE_MIN_LISTS   16
+#define PRISM_ADAPTIVE_MIN_DIVISOR 16
+
+void
+prism_query_set_adaptive_probing(bool enabled)
+{
+	g_adaptive_probing = enabled;
+}
+
+void
+prism_query_set_adaptive_probing_patience(double patience)
+{
+	g_adaptive_probing_patience = patience;
+}
+
+/*
+ * Lists an adaptive scan of up to nprobe lets pass without improving the
+ * top-k, when the last list to improve it was at rank last_improve.
+ */
+static uint32_t
+adaptive_probing_patience(uint32_t nprobe, uint32_t last_improve)
+{
+	uint32_t min_lists = nprobe / PRISM_ADAPTIVE_MIN_DIVISOR;
+
+	if (min_lists < PRISM_ADAPTIVE_MIN_LISTS)
+		min_lists = PRISM_ADAPTIVE_MIN_LISTS;
+
+	double patience = g_adaptive_probing_patience * (double)last_improve;
+
+	if (patience <= (double)min_lists)
+		return min_lists;
+	if (patience >= (double)nprobe)
+		return nprobe;
+	return (uint32_t)patience;
+}
+
 /* qsort comparator for probe_order indices by probe_dists (context via
  * a file-static base pointer; the scan path is single-threaded per
  * backend). */
@@ -395,7 +441,8 @@ scan_clusters(
 	}
 
 	/*
-	 * Phase A (only when the probe set was expanded): re-rank the routed
+	 * Phase A (when the probe set was expanded, or the scan is adaptive and
+	 * the centroids compressed): re-rank the routed
 	 * clusters by EXACT query-centroid distance. The beam's RaBitQ
 	 * distances are 1-bit estimates whose noise scrambles the probe
 	 * order; each cluster's first posting page stores the full-precision
@@ -406,7 +453,12 @@ scan_clusters(
 	const uint32_t *order  = NULL;
 	uint32_t		n_scan = n_results;
 
-	if (n_results > scan_limit)
+	/* An adaptive scan stops on the order alone, so it needs the exact one
+	 * even where no extra clusters were routed to choose among. */
+	bool exact_centroids = idx->centroid_format == PRISM_CENTROID_FMT_FLOAT ||
+						   idx->centroid_format == PRISM_CENTROID_FMT_HALF;
+
+	if (n_results > scan_limit || (g_adaptive_probing && !exact_centroids))
 	{
 		/* Clusters past probe_refs_max keep no reference and gather it
 		 * again when scanned. */
@@ -480,14 +532,17 @@ scan_clusters(
 		g_probe_sort_dists = qs->probe_dists;
 		qsort(qs->probe_order, n_results, sizeof(uint32_t), cmp_probe_order);
 
-		order  = qs->probe_order;
-		n_scan = scan_limit;
+		order = qs->probe_order;
+		if (n_scan > scan_limit)
+			n_scan = scan_limit;
 	}
 
 	uint32_t total_pages   = 0;
 	uint32_t total_skipped = 0;
 	uint32_t total_entries = 0;
 	uint32_t scanned	   = 0;
+	uint32_t last_improve  = 0;
+	bool	 stopped_early = false;
 
 	for (uint32_t r = 0; r < n_scan; r++)
 	{
@@ -521,12 +576,35 @@ scan_clusters(
 		vs_rabitq_init_query_state(
 				&qs->cluster_qs, qs->pt_query, pt_cent, dim, mode);
 
+		Distance threshold_before = vs_topk_threshold(topk);
+		uint32_t admitted_before  = topk->ub_admitted;
+
 		prism_posting_scan_cluster(&qs->pscan, topk);
 		total_pages += qs->pscan.pages_read;
 		total_skipped += qs->pscan.pages_skipped;
 		total_entries += qs->pscan.entries_scanned;
 		prism_posting_scan_end_cluster(&qs->pscan);
 		scanned++;
+
+		if (!g_adaptive_probing)
+			continue;
+
+		/*
+		 * A list improves the top-k by filling it, by lowering the k-th
+		 * bound, or by replacing an entry level with others at that bound,
+		 * which leaves the bound where it was.
+		 */
+		if (topk->ub_count < topk->k ||
+			vs_topk_threshold(topk) < threshold_before ||
+			topk->ub_admitted != admitted_before)
+			last_improve = r;
+		else if (
+				r - last_improve >
+				adaptive_probing_patience(scan_limit, last_improve))
+		{
+			stopped_early = r + 1 < n_scan;
+			break;
+		}
 	}
 
 	qs->pscan.storage = NULL;
@@ -534,6 +612,8 @@ scan_clusters(
 	if (stats != NULL)
 	{
 		stats->clusters_scanned		   = scanned;
+		stats->adaptive_probing		   = g_adaptive_probing;
+		stats->stopped_early		   = stopped_early;
 		stats->posting_pages_read	   = total_pages;
 		stats->posting_pages_skipped   = total_skipped;
 		stats->posting_entries_scanned = total_entries;

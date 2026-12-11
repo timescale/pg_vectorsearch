@@ -403,6 +403,8 @@ Index metadata is stored in multiple locations depending on its nature:
 
 **GUCs** (session-level):
 - `prism.nprobe` — clusters to search. `0` derives it from the index.
+- `prism.adaptive_probing`, `prism.adaptive_probing_patience` — stop a
+  scan before `nprobe` clusters once they stop improving the result.
 - `prism.query_limit` — cap on the top-k the scan sizes from `LIMIT`.
 - `prism.rerank`, `prism.rerank_pool` — exact heap rerank, and its pool cap.
 - `prism.distance_mode` — `default` uses the index setting; `asymmetric` or

@@ -41,6 +41,35 @@ query scans the `nprobe` clusters nearest the query vector.
   few times the auto value. `SET LOCAL` lets a single transaction pay
   for recall only where it matters.
 
+### prism.adaptive_probing (GUC, query time)
+
+**Affects: on, queries scan fewer clusters for nearly the same recall;
+how many varies per query.**
+
+Clusters are scanned closest first, so the ones holding a query's
+neighbours come early and the rest add nothing. With adaptive probing
+on, a scan stops once clusters stop improving its result, and
+`prism.nprobe` becomes the most clusters a query scans rather than the
+number it scans. Easy queries stop after a few; hard ones use the full
+`nprobe`.
+
+- **Default:** `off`.
+- **Turn it on** together with a higher `prism.nprobe` than you would
+  otherwise set: the high ceiling serves the queries that need it
+  without every query paying for it.
+- A scan never stops before it has collected as many candidate rows as
+  it was asked for, and always scans a minimum of clusters first (16, or
+  a sixteenth of `nprobe` if that is more). Candidates are index
+  entries: rows deleted but not yet vacuumed count among them and are
+  dropped afterwards, as with a fixed `nprobe`.
+- `prism.adaptive_probing_patience` (default `2`) sets how long a scan
+  waits: it stops once more clusters have passed without improving the
+  result than this multiple of the position of the last one that did.
+  Raise it for a little more recall at the cost of scanning further.
+- `EXPLAIN (ANALYZE, VERBOSE)` reports `Stopped Early` and the
+  `Posting Lists Scanned` for a query.
+- The planner still costs the scan as if it read `nprobe` clusters.
+
 ### prism.query_limit (GUC, query time)
 
 **Affects: how many rows an index scan is sized to return; normally

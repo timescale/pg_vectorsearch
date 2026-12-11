@@ -577,6 +577,8 @@ execute_search(IndexScanDesc scan)
 			&qstats);
 
 	ss->stats.clusters_scanned		  = qstats.clusters_scanned;
+	ss->stats.adaptive_probing		  = qstats.adaptive_probing;
+	ss->stats.stopped_early			  = qstats.stopped_early;
 	ss->stats.centroid_pages_read	  = qstats.centroid_pages_read;
 	ss->stats.posting_pages_read	  = qstats.posting_pages_read;
 	ss->stats.posting_pages_skipped	  = qstats.posting_pages_skipped;

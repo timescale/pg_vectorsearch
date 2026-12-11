@@ -71,6 +71,10 @@ typedef struct VsTopK
 	uint32_t	 cand_count;	/* buffered candidates */
 	uint32_t	 cand_capacity; /* allocated capacity */
 	uint32_t	 cur_src;		/* diagnostic: rank stamped onto inserts */
+	/* Entries the threshold heap has taken in, appended or in place of a
+	 * worse one. Only differences mean anything: it wraps and is never
+	 * reset. */
+	uint32_t ub_admitted;
 	/*
 	 * Admit a candidate whose lower bound is level with the threshold,
 	 * instead of only one strictly below it. Such a candidate can never

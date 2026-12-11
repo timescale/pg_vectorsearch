@@ -79,6 +79,34 @@ TEST(topk_create_reports_heap_capacity)
 	vs_topk_destroy(topk);
 }
 
+TEST(topk_counts_entries_the_heap_admits)
+{
+	/* Entries level at the k-th bound: a better one replaces one of them
+	 * and the threshold stays where it was, so only the count shows that
+	 * the top-k improved. */
+	VsTopK topk;
+	vs_topk_init(&topk, 3);
+
+	for (uint64_t id = 0; id < 3; id++)
+		vs_topk_insert(&topk, 10.0f, 0.0f, id);
+	ASSERT_EQ(3u, topk.ub_admitted, "filling the heap admits each entry");
+
+	Distance threshold = vs_topk_threshold(&topk);
+
+	vs_topk_insert(&topk, 1.0f, 0.0f, 3);
+	ASSERT_FLOAT_EQ(
+			threshold,
+			vs_topk_threshold(&topk),
+			0.0f,
+			"a better entry among ties leaves the threshold");
+	ASSERT_EQ(4u, topk.ub_admitted, "but is counted");
+
+	vs_topk_insert(&topk, 20.0f, 0.0f, 4);
+	vs_topk_insert(&topk, 10.0f, 0.0f, 5);
+	ASSERT_EQ(4u, topk.ub_admitted, "a worse or level entry is not");
+	vs_topk_cleanup(&topk);
+}
+
 TEST(topk_threshold_empty)
 {
 	VsTopK topk;

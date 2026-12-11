@@ -68,6 +68,8 @@ prism_explain_hook(
 	ExplainPropertyInteger("Top-K", NULL, stats->top_k, es);
 	ExplainPropertyInteger(
 			"Posting Lists Scanned", NULL, stats->clusters_scanned, es);
+	if (stats->adaptive_probing)
+		ExplainPropertyBool("Stopped Early", stats->stopped_early, es);
 	ExplainPropertyInteger(
 			"Centroid Pages Read", NULL, stats->centroid_pages_read, es);
 	ExplainPropertyInteger(

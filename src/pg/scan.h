@@ -31,6 +31,8 @@ typedef struct PrismScanStats
 	/* Centroid beam search */
 	uint32_t clusters_scanned;
 	uint32_t centroid_pages_read;
+	bool	 adaptive_probing; /* prism.adaptive_probing was on */
+	bool	 stopped_early;	   /* and ended the scan before nprobe lists */
 
 	/* Posting scan */
 	uint32_t posting_pages_read;

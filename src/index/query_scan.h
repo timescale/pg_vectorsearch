@@ -37,6 +37,9 @@ typedef struct PrismQueryStats
 	uint32_t posting_pages_skipped; /* tombstoned all-dead pages skipped */
 	uint32_t posting_entries_scanned;
 	uint32_t clusters_scanned;
+	/* Adaptive probing was on, and it ended the scan before nprobe lists. */
+	bool adaptive_probing;
+	bool stopped_early;
 	/* Per-phase wall time in nanoseconds (0 when not measured). */
 	uint64_t centroid_ns; /* query rotation + centroid beam search */
 	uint64_t posting_ns;  /* cluster scan + candidate extraction */
@@ -223,6 +226,24 @@ uint32_t prism_query_beam_width(
  * pages are exact (float/half) — there is no ordering noise to fix.
  */
 void prism_query_set_probe_expand(double expand);
+
+/*
+ * Adaptive probing (prism.adaptive_probing).
+ *
+ * Lists are scanned closest first, so the ones that improve the top-k come
+ * early and the rest add nothing. With adaptive probing on, a scan stops
+ * once more lists have passed without improving the top-k than patience
+ * times the rank of the last list that did. nprobe is then the most lists
+ * a query scans rather than the number it scans.
+ *
+ * A scan never stops before the top-k is full, and always lets a minimum
+ * number of lists pass first (see PRISM_ADAPTIVE_MIN_LISTS).
+ *
+ * Off by default. Patience (prism.adaptive_probing_patience) defaults to 2;
+ * higher values scan further for a little more recall.
+ */
+void prism_query_set_adaptive_probing(bool enabled);
+void prism_query_set_adaptive_probing_patience(double patience);
 
 /*
  * Route a vector to its nearest leaf posting list(s) — the centroid-search
