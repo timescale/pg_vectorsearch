@@ -23,6 +23,7 @@
 #include <pgstat.h>
 #include <storage/buf_internals.h>
 #include <storage/bufmgr.h>
+#include <storage/fd.h>
 #include <storage/read_stream.h>
 #include <utils/memutils.h>
 #include <utils/snapmgr.h>
@@ -247,13 +248,18 @@ bufcache_in_memory(const VsPgStorage *s, BlockNumber blkno)
  * kernel reads a posting list's continuation pages in one piece while the
  * scan is still busy with earlier lists. A run whose first page is in
  * shared buffers was read not long ago, and the rest of it with it.
+ *
+ * smgrprefetch() must not be called with direct I/O, where there is no
+ * kernel page cache to read into.
  */
 static void
 pg_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
-	if (effective_io_concurrency == 0 || bufcache_in_memory(s, blkno))
+	if (effective_io_concurrency == 0 ||
+		(io_direct_flags & IO_DIRECT_DATA) != 0 ||
+		bufcache_in_memory(s, blkno))
 		return;
 
 	if (s->prefetch_nblocks == 0)
