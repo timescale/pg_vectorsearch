@@ -116,6 +116,9 @@ typedef struct PrismQueryState
 	 * Sized to max_nprobe at init. */
 	float	 *probe_dists;
 	uint32_t *probe_order;
+	/* Where each routed cluster's chain continues after its head, noted by
+	 * the re-rank for the scan to read ahead. Sized to max_nprobe. */
+	BlockNumber *probe_next;
 	/* Spilled layout only: the references the probe re-rank gathered, kept
 	 * for the scan pass so a reference chain is read once per query, and
 	 * the block each list's entries begin on. Sized to the routed set the

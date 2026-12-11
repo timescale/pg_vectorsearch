@@ -296,6 +296,16 @@ prism_posting_scan_pt_centroid(const PrismPostingScan *scan)
 	return prism_posting_pt_centroid(scan->cur_page);
 }
 
+BlockNumber
+prism_posting_scan_next_blkno(const PrismPostingScan *scan)
+{
+	/* A flat buffer has no page trailer to read a link from. */
+	if (scan->cur_page == NULL ||
+		(scan->storage == NULL && scan->page_base == NULL))
+		return InvalidBlockNumber;
+	return prism_posting_opaque(scan->cur_page)->next_blkno;
+}
+
 void
 prism_posting_scan_begin_flat(
 		PrismPostingScan *scan, RaBitQQueryState *qstate, char *flat_buf)

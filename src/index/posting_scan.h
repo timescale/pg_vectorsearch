@@ -172,6 +172,10 @@ void prism_posting_scan_end_cluster(PrismPostingScan *scan);
  */
 const float *prism_posting_scan_pt_centroid(const PrismPostingScan *scan);
 
+/* Block after the page the scan is on, InvalidBlockNumber at the chain's end
+ * or with no page open. Right after begin_cluster that page is the head. */
+BlockNumber prism_posting_scan_next_blkno(const PrismPostingScan *scan);
+
 /*
  * Score and prune a full cluster.
  *

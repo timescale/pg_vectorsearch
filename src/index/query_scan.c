@@ -96,6 +96,7 @@ prism_query_state_init(
 	 * probe set; see prism_query_set_probe_expand). */
 	qs->probe_dists = vs_alloc(max_nprobe * sizeof(float));
 	qs->probe_order = vs_alloc(max_nprobe * sizeof(uint32_t));
+	qs->probe_next	= vs_alloc(max_nprobe * sizeof(BlockNumber));
 	/* probe_refs / probe_entries (spilled layout only) are sized on the
 	 * first expanded probe set, to the clusters it routed: dim floats per
 	 * cluster is the largest buffer a scan state owns, and a query whose
@@ -385,6 +386,12 @@ adaptive_probing_patience(uint32_t nprobe, uint32_t last_improve)
 	return (uint32_t)patience;
 }
 
+/* Lists the scan reads ahead of the one it is scoring, the pages it assumes
+ * a list's run holds before it has measured any, and the most it asks for. */
+#define PRISM_READAHEAD_LISTS		  64
+#define PRISM_READAHEAD_RUN_PAGES	  8
+#define PRISM_READAHEAD_MAX_RUN_PAGES 64
+
 /* qsort comparator for probe_order indices by probe_dists (context via
  * a file-static base pointer; the scan path is single-threaded per
  * backend). */
@@ -498,6 +505,7 @@ scan_clusters(
 		{
 			qs->probe_order[j] = j;
 			qs->probe_dists[j] = FLT_MAX;
+			qs->probe_next[j]  = InvalidBlockNumber;
 
 			BlockNumber ph = beam_results[j].posting_head;
 			if (ph == InvalidBlockNumber)
@@ -526,6 +534,7 @@ scan_clusters(
 			if (pt_cent != NULL)
 				qs->probe_dists[j] =
 						vs_l2_distance_squared(qs->pt_query, pt_cent, dim);
+			qs->probe_next[j] = prism_posting_scan_next_blkno(&qs->pscan);
 			prism_posting_scan_end_cluster(&qs->pscan);
 		}
 
@@ -544,10 +553,49 @@ scan_clusters(
 	uint32_t last_improve  = 0;
 	bool	 stopped_early = false;
 
+	/*
+	 * Read-ahead. The bulk build writes a list's continuation pages as one
+	 * run, apart from its head, and the re-rank above noted where each run
+	 * starts. Advising the storage of the runs of the next few lists lets
+	 * their reads overlap with scoring instead of each page stalling the
+	 * scan in turn. A run's length is not known ahead of reading it, so it
+	 * is taken from the lists scanned so far.
+	 */
+	uint32_t ahead	   = 0; /* next position in order[] to read ahead */
+	uint32_t run_pages = PRISM_READAHEAD_RUN_PAGES;
+	uint32_t run_total = 0;
+
 	for (uint32_t r = 0; r < n_scan; r++)
 	{
 		uint32_t	j  = order ? order[r] : r;
 		BlockNumber ph = beam_results[j].posting_head;
+
+		if (order != NULL)
+		{
+			uint32_t until = r + PRISM_READAHEAD_LISTS;
+
+			if (until > n_scan)
+				until = n_scan;
+			if (g_adaptive_probing)
+			{
+				/* Only as far as the scan is sure to go: a list read
+				 * ahead and then not scanned is wasted I/O. */
+				uint32_t sure =
+						last_improve +
+						adaptive_probing_patience(scan_limit, last_improve) +
+						2;
+
+				if (until > sure)
+					until = sure;
+			}
+			if (ahead < r)
+				ahead = r;
+			for (; ahead < until; ahead++)
+				vs_storage_prefetch_range(
+						qs->pscan.storage,
+						qs->probe_next[order[ahead]],
+						run_pages);
+		}
 		if (ph == InvalidBlockNumber)
 			continue;
 
@@ -585,6 +633,12 @@ scan_clusters(
 		total_entries += qs->pscan.entries_scanned;
 		prism_posting_scan_end_cluster(&qs->pscan);
 		scanned++;
+
+		/* Size the next runs a quarter over the mean seen so far. */
+		run_total += qs->pscan.pages_read > 0 ? qs->pscan.pages_read - 1 : 0;
+		run_pages = (run_total + run_total / 4) / scanned + 1;
+		if (run_pages > PRISM_READAHEAD_MAX_RUN_PAGES)
+			run_pages = PRISM_READAHEAD_MAX_RUN_PAGES;
 
 		if (!g_adaptive_probing)
 			continue;

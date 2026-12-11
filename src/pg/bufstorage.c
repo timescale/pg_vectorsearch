@@ -217,6 +217,61 @@ pg_prefetch_page(VsStorage *self, BlockNumber blkno)
 	PrefetchBuffer(s->index, MAIN_FORKNUM, blkno);
 }
 
+/*
+ * Whether the recent-buffers cache places blkno in shared buffers right now.
+ * Reads the buffer's tag without its lock, so the answer can be out of date
+ * either way. Good enough to decide whether an advisory prefetch is worth
+ * issuing.
+ */
+static inline bool
+bufcache_in_memory(const VsPgStorage *s, BlockNumber blkno)
+{
+	if (g_bufcache == NULL || blkno >= g_bufcache_len ||
+		!RelFileLocatorEquals(g_bufcache_locator, s->index->rd_locator))
+		return false;
+
+	Buffer buf = g_bufcache[blkno];
+
+	if (buf <= 0 || buf > NBuffers)
+		return false;
+
+	const BufferDesc *desc = GetBufferDescriptor(buf - 1);
+
+	return BufTagMatchesRelFileLocator(&desc->tag, &s->index->rd_locator) &&
+		   BufTagGetForkNum(&desc->tag) == MAIN_FORKNUM &&
+		   desc->tag.blockNum == blkno;
+}
+
+/*
+ * Prefetch a run of consecutive index pages with one request, so that the
+ * kernel reads a posting list's continuation pages in one piece while the
+ * scan is still busy with earlier lists. A run whose first page is in
+ * shared buffers was read not long ago, and the rest of it with it.
+ */
+static void
+pg_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
+{
+	VsPgStorage *s = PG_STORAGE(self);
+
+	if (effective_io_concurrency == 0 || bufcache_in_memory(s, blkno))
+		return;
+
+	if (s->prefetch_nblocks == 0)
+		s->prefetch_nblocks = RelationGetNumberOfBlocks(s->index);
+	if (blkno >= s->prefetch_nblocks)
+		return;
+	if (nblocks > s->prefetch_nblocks - blkno)
+		nblocks = s->prefetch_nblocks - blkno;
+
+	/* A run that crosses a segment boundary is advised up to the boundary. */
+	BlockNumber seg_left = RELSEG_SIZE - blkno % RELSEG_SIZE;
+
+	if (nblocks > seg_left)
+		nblocks = seg_left;
+
+	smgrprefetch(RelationGetSmgr(s->index), MAIN_FORKNUM, blkno, (int)nblocks);
+}
+
 /* ----------------------------------------------------------------
  * Write path
  * ---------------------------------------------------------------- */
@@ -645,14 +700,15 @@ pg_rerank_readstream(
  * ---------------------------------------------------------------- */
 
 static const VsStorageOps pg_storage_ops = {
-		.read_page	  = pg_read_page,
-		.release_page = pg_release_page,
-		.prefetch	  = pg_prefetch_page,
-		.write_page	  = pg_write_page,
-		.new_page	  = pg_new_page,
-		.commit_page  = pg_commit_page,
-		.extend		  = pg_extend,
-		.rerank		  = pg_rerank,
+		.read_page		= pg_read_page,
+		.release_page	= pg_release_page,
+		.prefetch		= pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
+		.write_page		= pg_write_page,
+		.new_page		= pg_new_page,
+		.commit_page	= pg_commit_page,
+		.extend			= pg_extend,
+		.rerank			= pg_rerank,
 };
 
 /*
@@ -681,26 +737,28 @@ pg_read_page_nocache(VsStorage *self, BlockNumber blkno)
 }
 
 static const VsStorageOps pg_storage_readstream_ops = {
-		.read_page	  = pg_read_page,
-		.release_page = pg_release_page,
-		.prefetch	  = pg_prefetch_page,
-		.write_page	  = pg_write_page,
-		.new_page	  = pg_new_page,
-		.commit_page  = pg_commit_page,
-		.extend		  = pg_extend,
-		.rerank		  = pg_rerank_readstream,
+		.read_page		= pg_read_page,
+		.release_page	= pg_release_page,
+		.prefetch		= pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
+		.write_page		= pg_write_page,
+		.new_page		= pg_new_page,
+		.commit_page	= pg_commit_page,
+		.extend			= pg_extend,
+		.rerank			= pg_rerank_readstream,
 };
 
 /* Inspection: the standard ops with the cache-bypassing read. */
 static const VsStorageOps pg_storage_inspect_ops = {
-		.read_page	  = pg_read_page_nocache,
-		.release_page = pg_release_page,
-		.prefetch	  = pg_prefetch_page,
-		.write_page	  = pg_write_page,
-		.new_page	  = pg_new_page,
-		.commit_page  = pg_commit_page,
-		.extend		  = pg_extend,
-		.rerank		  = NULL,
+		.read_page		= pg_read_page_nocache,
+		.release_page	= pg_release_page,
+		.prefetch		= pg_prefetch_page,
+		.prefetch_range = pg_prefetch_range,
+		.write_page		= pg_write_page,
+		.new_page		= pg_new_page,
+		.commit_page	= pg_commit_page,
+		.extend			= pg_extend,
+		.rerank			= NULL,
 };
 
 void
@@ -722,13 +780,14 @@ vs_pg_storage_init(
 		s->base.ops = &pg_storage_readstream_ops;
 	else
 		s->base.ops = &pg_storage_ops;
-	s->index	  = index;
-	s->rel		  = rel;
-	s->snapshot	  = NULL;
-	s->build_mode = false;
-	s->cur_buf	  = InvalidBuffer;
-	s->metric	  = metric;
-	s->read_count = 0;
+	s->index			= index;
+	s->rel				= rel;
+	s->snapshot			= NULL;
+	s->build_mode		= false;
+	s->cur_buf			= InvalidBuffer;
+	s->metric			= metric;
+	s->read_count		= 0;
+	s->prefetch_nblocks = 0;
 	/*
 	 * Left NULL: every caller inits with rel = NULL, and rerank -- the only
 	 * consumer -- returns early without a heap relation. It is resolved in
