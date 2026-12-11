@@ -1,5 +1,107 @@
 # Changelog
 
+## [0.3.0] - 2026-12-11
+
+### Highlights
+
+This release follows 0.2.0 with new features and bug fixes. It is
+still alpha quality. Indexes do not need to be rebuilt. We recommend
+upgrading, in particular if you use cosine distance or order by a
+tie-breaker after the distance.
+
+- Adaptive probing. Clusters are scanned closest first, and with
+  `prism.adaptive_probing` on, a scan stops once further clusters stop
+  improving its result. `prism.nprobe` then becomes the most clusters
+  a query scans rather than the number it scans. Easy queries stop
+  after a few, and hard ones still get the full `nprobe`, so a high
+  `nprobe` no longer costs every query. `EXPLAIN (ANALYZE, VERBOSE)`
+  shows whether a scan stopped early.
+- `prism_auto_nlist(row_count, dim)` returns the cluster count an
+  index build picks for that many rows at that dimension. An optional
+  third argument takes the index's `target_pages`.
+- Scans read ahead the posting lists they are about to reach, so the
+  kernel fetches a list's pages while the scan works on earlier ones.
+  This needs `effective_io_concurrency` above 0 and is skipped under
+  direct I/O.
+
+New settings:
+
+- `prism.adaptive_probing` (default `off`) stops a scan once further
+  clusters stop improving its result. Turn it on together with a
+  higher `prism.nprobe` than you would otherwise set.
+- `prism.adaptive_probing_patience` (default `2`) sets how long an
+  adaptive scan waits for the result to improve, as a multiple of the
+  position of the last cluster that did. Raise it for a little more
+  recall.
+
+The tuning guide (`docs/tuning.md`) has the details.
+
+### Breaking changes & upgrade notes
+
+None.
+
+Upgrade from 0.2.0 with `ALTER EXTENSION pg_vectorsearch UPDATE`.
+
+### Known issues
+
+The known issues listed for 0.2.0 below all still apply.
+
+### Thanks
+
+- @pavanmanishd for reporting a crash when the query vector is `NULL`,
+  and for the first fix
+  ([#377](https://github.com/timescale/pg_vectorsearch/issues/377))
+- @aikhanjum for steps to reproduce that crash, and for fixing
+  tie-breaker queries scanning as if they had no `LIMIT`
+  ([#447](https://github.com/timescale/pg_vectorsearch/issues/447), [#403](https://github.com/timescale/pg_vectorsearch/issues/403))
+- @Vonng for reporting and fixing a build failure with Clang 15
+  ([#440](https://github.com/timescale/pg_vectorsearch/issues/440))
+- @boutaga for reporting that `pg_statio_*_indexes` showed a negative
+  `idx_blks_read` for a `prism` index
+  ([#446](https://github.com/timescale/pg_vectorsearch/issues/446))
+- @jgpruitt for suggesting `prism_auto_nlist`, to see the cluster
+  count an index build picks, and for reporting that tie-breaker
+  queries scanned as if they had no `LIMIT`
+  ([#406](https://github.com/timescale/pg_vectorsearch/issues/406), [#403](https://github.com/timescale/pg_vectorsearch/issues/403))
+
+### Changes
+
+- Adaptive probing with `prism.adaptive_probing` and
+  `prism.adaptive_probing_patience`
+  ([575e627](https://github.com/timescale/pg_vectorsearch/commit/575e627dde2e6d45302e2f8991427dae7c212ba2))
+- `prism_auto_nlist` computes the automatic cluster count
+  ([b80ed12](https://github.com/timescale/pg_vectorsearch/commit/b80ed12f6d10cd316d0380988172c6e4de130519))
+- Faster scans from reading posting lists ahead, and from less work in
+  the centroid search and in collecting candidates. The centroid
+  search also uses less memory per query, most noticeably at a high
+  `prism.nprobe`
+  ([fbab34a](https://github.com/timescale/pg_vectorsearch/commit/fbab34a0f3ebb6ad20ff32ef0297dbd85f0b5030),
+  [05d49b0](https://github.com/timescale/pg_vectorsearch/commit/05d49b0e18542e2dbb1713d03603daedb6df131c),
+  [81627e6](https://github.com/timescale/pg_vectorsearch/commit/81627e6a4216d428bba34c21ebe6cbef618dc969))
+- Fixed `<=>` and `cosine_distance` returning a wrong distance for
+  vectors with very small or very large components, which also kept a
+  cosine query on such a vector from finding its neighbours
+  ([ecb0a1e](https://github.com/timescale/pg_vectorsearch/commit/ecb0a1e166fb36d9ae403239540b5c74f61d16c0))
+- Fixed queries such as `ORDER BY v <-> q, id LIMIT 20`, and
+  `FETCH FIRST n ROWS WITH TIES`, returning an arbitrary subset of rows
+  that share a distance instead of the ones the tie-breaker picks.
+  Paging through such rows could show a row on two pages
+  ([8a92261](https://github.com/timescale/pg_vectorsearch/commit/8a9226142e92facebd411bf6c2b6e518d306a020))
+- Fixed a query with a tie-breaker after the distance scanning as if
+  it had no `LIMIT`, doing far more work than the `LIMIT` needed
+  ([5813904](https://github.com/timescale/pg_vectorsearch/commit/58139041f4d5f605ad85fa8ba7232d75126f04e0))
+- Fixed a crash when the query vector is `NULL`, for example a
+  prepared statement's parameter
+  ([b344484](https://github.com/timescale/pg_vectorsearch/commit/b344484dc977de42635bb7b9157117cfbf5cf4df))
+- Fixed a high `prism.nprobe` not reaching every cluster of an index
+  with many clusters. A fixed ceiling cut it short
+  ([f20c64f](https://github.com/timescale/pg_vectorsearch/commit/f20c64f910a5bda98257bb32b15f6621119734e7))
+- Fixed `pg_statio_*_indexes` miscounting block reads and hits for a
+  `prism` index whose pages were already in shared buffers
+  ([b3ceb94](https://github.com/timescale/pg_vectorsearch/commit/b3ceb94f41845dce3d8cdd3a2e8b73a2fe06ead6))
+
+[Full changelog](https://github.com/timescale/pg_vectorsearch/compare/v0.2.0...v0.3.0)
+
 ## [0.2.0] - 2026-11-20
 
 ### Highlights
