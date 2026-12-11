@@ -33,6 +33,9 @@ class BenchRegressTest(unittest.TestCase):
             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
         ):
             self.env.pop(name, None)
+        # In CI these name the real job's summary and outputs.
+        for name in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT"):
+            self.env.pop(name, None)
 
         # Both tips diverge from a common commit, and the checkout is dirty.
         self.git("init", "-q", "-b", "target")
