@@ -31,18 +31,20 @@
 PG_MODULE_MAGIC;
 
 /* GUC variables */
-int			prism_distance_mode			= VS_DISTANCE_MODE_DEFAULT;
-int			prism_nprobe				= 0;
-int			prism_query_limit			= 0;
-int			prism_fastscan_bits			= 16;
-bool		prism_rerank				= true;
-bool		prism_log_build_stats		= false;
-double		prism_centroid_error_scale	= 0.0;
-double		prism_centroid_beam_scale	= 0.5;
-int			prism_leaf_refine_threshold = 0;
-static bool prism_recent_buffers		= true;
-double		prism_probe_expand			= 2.0;
-static int	prism_rerank_pool			= 0;
+int			  prism_distance_mode			  = VS_DISTANCE_MODE_DEFAULT;
+int			  prism_nprobe					  = 0;
+int			  prism_query_limit				  = 0;
+int			  prism_fastscan_bits			  = 16;
+bool		  prism_rerank					  = true;
+bool		  prism_log_build_stats			  = false;
+double		  prism_centroid_error_scale	  = 0.0;
+double		  prism_centroid_beam_scale		  = 0.5;
+int			  prism_leaf_refine_threshold	  = 0;
+static bool	  prism_recent_buffers			  = true;
+double		  prism_probe_expand			  = 2.0;
+static int	  prism_rerank_pool				  = 0;
+static bool	  prism_adaptive_probing		  = false;
+static double prism_adaptive_probing_patience = 2.0;
 
 static void
 vs_recent_buffers_assign_hook(bool newval, void *extra)
@@ -54,6 +56,18 @@ static void
 vs_probe_expand_assign_hook(double newval, void *extra)
 {
 	prism_query_set_probe_expand(newval);
+}
+
+static void
+vs_adaptive_probing_assign_hook(bool newval, void *extra)
+{
+	prism_query_set_adaptive_probing(newval);
+}
+
+static void
+vs_adaptive_probing_patience_assign_hook(double newval, void *extra)
+{
+	prism_query_set_adaptive_probing_patience(newval);
 }
 
 static void
@@ -371,6 +385,41 @@ _PG_init(void)
 			0,
 			NULL,
 			vs_probe_expand_assign_hook,
+			NULL);
+
+	DefineCustomBoolVariable(
+			VS_GUC_PREFIX ".adaptive_probing",
+			"Stop a scan once further posting lists stop improving the "
+			"result.",
+			"Lists are scanned closest first. When on, a scan ends once "
+			"more lists have passed without improving the top-k than "
+			"prism.adaptive_probing_patience times the rank of the last "
+			"list that did, so prism.nprobe becomes the most lists a query "
+			"scans rather than the number it scans. A scan never stops "
+			"before the top-k is full.",
+			&prism_adaptive_probing,
+			false,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_adaptive_probing_assign_hook,
+			NULL);
+
+	DefineCustomRealVariable(
+			VS_GUC_PREFIX ".adaptive_probing_patience",
+			"How long an adaptive scan waits for the result to improve.",
+			"Lists that may pass without improving the top-k, as a "
+			"multiple of the rank of the last list that improved it. "
+			"Higher values scan further for a little more recall. Only "
+			"used with prism.adaptive_probing.",
+			&prism_adaptive_probing_patience,
+			2.0,
+			0.0,
+			1000.0,
+			PGC_USERSET,
+			0,
+			NULL,
+			vs_adaptive_probing_patience_assign_hook,
 			NULL);
 
 	DefineCustomIntVariable(

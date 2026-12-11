@@ -671,5 +671,92 @@ SELECT id FROM auto_nprobe_test ORDER BY v <-> '[25,0,0]' LIMIT 1;
 RESET enable_seqscan;
 DROP TABLE auto_nprobe_test;
 
+-- ============================================================
+-- prism.adaptive_probing: a scan stops once lists stop improving the top-k
+-- ============================================================
+SHOW prism.adaptive_probing;
+SHOW prism.adaptive_probing_patience;
+SET prism.adaptive_probing_patience = -1;
+
+-- 100 tight, well separated clusters of 20 points. A query on a cluster has
+-- its neighbours in the first list or two, so every later list is wasted.
+CREATE TABLE adaptive_test (id serial, v vec32(16));
+INSERT INTO adaptive_test (v)
+    SELECT (SELECT array_agg((10 * sin(c * 12.9898 + j * 78.233) +
+                              0.05 * sin((c * 20 + m) * 3.7 + j * 1.3))::real)
+            FROM generate_series(0, 15) j)::vec32(16)
+    FROM generate_series(0, 99) c, generate_series(1, 20) m;
+CREATE INDEX adaptive_idx ON adaptive_test USING prism (v)
+    WITH (nlist = 100);
+
+-- The Prism statistics EXPLAIN ANALYZE reports for a query, by default one
+-- on cluster 7.
+CREATE FUNCTION adaptive_stats(
+    k int, q text DEFAULT '(SELECT v FROM adaptive_test WHERE id = 141)')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+    explain_json jsonb;
+BEGIN
+    EXECUTE format('EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF,
+                            FORMAT JSON)
+        SELECT id FROM adaptive_test ORDER BY v <-> %s LIMIT %s', q, k)
+    INTO explain_json;
+    RETURN jsonb_path_query_first(explain_json, '$.**.Prism');
+END $$;
+
+SET enable_seqscan = off;
+SET prism.nprobe = 100;
+
+-- Off: every list is scanned, and EXPLAIN says nothing about stopping.
+SELECT (s->>'Posting Lists Scanned')::int AS lists_scanned,
+       s->>'Stopped Early' AS stopped_early
+    FROM adaptive_stats(5) s;
+CREATE TEMP TABLE adaptive_full AS
+    SELECT id FROM adaptive_test ORDER BY v <->
+        (SELECT v FROM adaptive_test WHERE id = 141) LIMIT 5;
+
+-- On: the scan stops early with the same rows.
+SET prism.adaptive_probing = on;
+SELECT (s->>'Posting Lists Scanned')::int < 50 AS scanned_under_half,
+       s->>'Stopped Early' AS stopped_early
+    FROM adaptive_stats(5) s;
+SELECT count(*) AS same_rows FROM adaptive_full JOIN (
+    SELECT id FROM adaptive_test ORDER BY v <->
+        (SELECT v FROM adaptive_test WHERE id = 141) LIMIT 5) a USING (id);
+
+-- A scan never stops before the top-k is full: 1000 rows need 50 lists.
+SELECT (s->>'Posting Lists Scanned')::int >= 50 AS scanned_enough,
+       (s->>'Rerank Results')::int AS results
+    FROM adaptive_stats(1000) s;
+
+-- A scan lets a minimum of lists pass, so a small nprobe is scanned whole.
+SET prism.nprobe = 8;
+SELECT (s->>'Posting Lists Scanned')::int AS lists_scanned,
+       s->>'Stopped Early' AS stopped_early
+    FROM adaptive_stats(5) s;
+
+-- Patience sets how long a scan waits. A query at the origin is about as far
+-- from every cluster, so lists improve its top-k at any depth and the wait
+-- is a multiple of that depth: none at patience 0, the whole probe at 1000.
+SET prism.nprobe = 100;
+SET prism.adaptive_probing_patience = 0;
+CREATE TEMP TABLE adaptive_impatient AS
+    SELECT (s->>'Posting Lists Scanned')::int AS lists
+    FROM adaptive_stats(5, $$'[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]'::vec32$$) s;
+SET prism.adaptive_probing_patience = 1000;
+SELECT i.lists < 100 AS impatient_stops_early,
+       (s->>'Posting Lists Scanned')::int AS patient_lists
+    FROM adaptive_impatient i,
+         adaptive_stats(5, $$'[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]'::vec32$$) s;
+
+RESET prism.adaptive_probing_patience;
+RESET prism.adaptive_probing;
+RESET prism.nprobe;
+RESET enable_seqscan;
+DROP FUNCTION adaptive_stats(int, text);
+DROP TABLE adaptive_impatient;
+DROP TABLE adaptive_full;
+DROP TABLE adaptive_test;
+
 -- Cleanup
 DROP TABLE query_settings_test;

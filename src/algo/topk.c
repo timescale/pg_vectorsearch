@@ -252,6 +252,7 @@ ub_insert(VsTopK *topk, Distance ub, uint64_t id, bool track)
 		uint32_t i		 = topk->ub_count++;
 		topk->ub_heap[i] = ub;
 		topk->ub_ids[i]	 = id;
+		topk->ub_admitted++;
 		if (track)
 			map_add(topk, id, i);
 		ub_sift_up(heap_arrays(topk), i, track);
@@ -263,6 +264,7 @@ ub_insert(VsTopK *topk, Distance ub, uint64_t id, bool track)
 			map_remove(topk, topk->ub_slot[0]);
 		topk->ub_heap[0] = ub;
 		topk->ub_ids[0]	 = id;
+		topk->ub_admitted++;
 		if (track)
 			map_add(topk, id, 0);
 		ub_sift_down(heap_arrays(topk), topk->ub_count, 0, track);
@@ -308,8 +310,9 @@ vs_topk_init(VsTopK *topk, uint32_t k)
 	topk->cand_count	= 0;
 	topk->cand_capacity = cap;
 	/* Stamped onto every insert; only the query scan ever sets it. */
-	topk->cur_src	= 0;
-	topk->keep_ties = false;
+	topk->cur_src	  = 0;
+	topk->ub_admitted = 0;
+	topk->keep_ties	  = false;
 	topk_refresh_threshold(topk);
 
 	topk->map_ids	= NULL;

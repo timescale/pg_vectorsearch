@@ -1193,6 +1193,341 @@ TEST(null_and_zero_query_cosine_fastscan)
 	check_null_and_zero_query(result, DISTANCE_COSINE, 16);
 }
 
+/* A query's statistics count the lists it scanned and what it read from
+ * them, and start again with each query. */
+TEST(query_stats_count_one_query)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	/* The build may make more lists than it was asked for. */
+	nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	for (uint32_t q = 0; q < 2; q++)
+	{
+		PrismQueryStats stats = {0};
+
+		prism_query_execute(
+				&qs,
+				vecs + (size_t)q * dim,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				&stats);
+		ASSERT_EQ(nlist, stats.clusters_scanned, "every list is scanned");
+		ASSERT_EQ(
+				nvecs, stats.posting_entries_scanned, "and every vector once");
+		ASSERT_TRUE(
+				stats.posting_pages_read >= nlist,
+				"from at least a page per list");
+		ASSERT_EQ(0u, stats.posting_pages_skipped, "none of them skipped");
+		ASSERT_TRUE(
+				stats.max_contrib_rank < nlist,
+				"results come from a scanned list");
+	}
+
+	PrismQueryStats stats = {0};
+
+	prism_query_execute(
+			&qs, vecs, k, 2, VS_DISTANCE_MODE_ASYMMETRIC, true, false, &stats);
+	ASSERT_EQ(2u, stats.clusters_scanned, "a narrower probe scans fewer");
+	ASSERT_TRUE(
+			stats.posting_entries_scanned < nvecs,
+			"and reads only their vectors");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* Vectors in tight, well separated groups, group g holding the rows
+ * [g * per_group, (g + 1) * per_group). */
+static float *
+make_grouped_vectors(
+		uint32_t ngroups, uint32_t per_group, uint32_t dim, uint32_t seed)
+{
+	uint32_t rng	= seed;
+	float	*center = vs_alloc(dim * sizeof(float));
+	float *data = vs_alloc((size_t)ngroups * per_group * dim * sizeof(float));
+
+	for (uint32_t g = 0; g < ngroups; g++)
+	{
+		for (uint32_t j = 0; j < dim; j++)
+			center[j] = (float)((int)(vs_test_rand(&rng) % 10000) - 5000) /
+						500.0f;
+		for (uint32_t m = 0; m < per_group; m++)
+		{
+			float *v = data + ((size_t)g * per_group + m) * dim;
+
+			for (uint32_t j = 0; j < dim; j++)
+				v[j] = center[j] +
+					   (float)((int)(vs_test_rand(&rng) % 1000) - 500) /
+							   5000.0f;
+		}
+	}
+	vs_free(center);
+	return data;
+}
+
+/*
+ * With adaptive probing a scan stops once lists stop improving the top-k.
+ * A query whose neighbours all sit in one tight group has them after the
+ * first few lists, so it stops well short of nprobe with the same rows.
+ */
+TEST(adaptive_probing_stops_early)
+{
+	uint32_t dim = 32, ngroups = 100, per_group = 20, k = 5;
+	uint32_t nvecs = ngroups * per_group;
+	float	*vecs  = make_grouped_vectors(ngroups, per_group, dim, 11);
+
+	PrismIndexConfig config = {
+			.nlist		   = ngroups,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	uint32_t nlist = idx->base.nlist;
+
+	PrismQueryState full, adaptive;
+	prism_query_state_init(&full, &idx->base, k, nlist);
+	prism_query_state_init(&adaptive, &idx->base, k, nlist);
+
+	for (uint32_t q = 0; q < 10; q++)
+	{
+		const float	   *query	   = vecs + (size_t)(q * 191) * dim;
+		PrismQueryStats full_stats = {0}, stats = {0};
+
+		uint32_t n = prism_query_execute(
+				&full,
+				query,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				&full_stats);
+		ASSERT_EQ(nlist, full_stats.clusters_scanned, "a full probe");
+		ASSERT_FALSE(full_stats.adaptive_probing, "reports it was not on");
+		ASSERT_FALSE(full_stats.stopped_early, "and did not stop early");
+
+		prism_query_set_adaptive_probing(true);
+		uint32_t m = prism_query_execute(
+				&adaptive,
+				query,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				&stats);
+		prism_query_set_adaptive_probing(false);
+
+		ASSERT_TRUE(stats.adaptive_probing, "an adaptive probe reports it");
+		ASSERT_TRUE(stats.stopped_early, "stops early");
+		ASSERT_TRUE(
+				stats.clusters_scanned < nlist / 2,
+				"well short of the lists it may scan");
+		ASSERT_EQ(n, m, "with as many rows");
+		for (uint32_t i = 0; i < n; i++)
+			ASSERT_EQ(
+					full.candidates[full.result_order[i]].id,
+					adaptive.candidates[adaptive.result_order[i]].id,
+					"and the same ones");
+	}
+
+	prism_query_state_cleanup(&adaptive);
+	prism_query_state_cleanup(&full);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/*
+ * Patience sets how long a scan waits past the last list that improved the
+ * top-k. Vectors without groups improve it at any depth, so the wait is a
+ * multiple of that depth and not the fewest lists a scan lets pass.
+ */
+TEST(adaptive_probing_patience_extends_the_scan)
+{
+	uint32_t dim = 32, nvecs = 4000, k = 5, nqueries = 20;
+	float	*vecs = make_vectors(nvecs, dim, 5);
+
+	PrismIndexConfig config = {
+			.nlist		   = 200,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	uint32_t nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	static const double patience[] = {0.0, 2.0, 8.0};
+	uint32_t			scanned[3] = {0};
+
+	prism_query_set_adaptive_probing(true);
+	for (uint32_t p = 0; p < 3; p++)
+	{
+		prism_query_set_adaptive_probing_patience(patience[p]);
+		for (uint32_t q = 0; q < nqueries; q++)
+		{
+			PrismQueryStats stats = {0};
+
+			prism_query_execute(
+					&qs,
+					vecs + (size_t)(q * 97) * dim,
+					k,
+					nlist,
+					VS_DISTANCE_MODE_ASYMMETRIC,
+					true,
+					false,
+					&stats);
+			scanned[p] += stats.clusters_scanned;
+		}
+	}
+	prism_query_set_adaptive_probing_patience(2.0);
+	prism_query_set_adaptive_probing(false);
+
+	ASSERT_TRUE(scanned[0] < scanned[1], "patience 2 scans past patience 0");
+	ASSERT_TRUE(scanned[1] < scanned[2], "and patience 8 further");
+	ASSERT_TRUE(
+			scanned[2] < nqueries * nlist,
+			"while still stopping short of every list");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/*
+ * An adaptive scan stops on the probe order, so it puts compressed
+ * centroids in exact order even when nprobe covers every list and there is
+ * nothing extra to choose among.
+ */
+TEST(adaptive_probing_orders_a_full_probe)
+{
+	uint32_t dim = 32, nvecs = 4000, k = 5;
+	float	*vecs = make_vectors(nvecs, dim, 5);
+
+	PrismIndexConfig config = {
+			.nlist		   = 200,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	uint32_t nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+	for (uint32_t i = 0; i < nlist; i++)
+		qs.probe_order[i] = UINT32_MAX;
+
+	prism_query_set_adaptive_probing(true);
+	prism_query_execute(
+			&qs,
+			vecs,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			NULL);
+	prism_query_set_adaptive_probing(false);
+
+	bool *seen = vs_alloc0(nlist * sizeof(bool));
+
+	for (uint32_t r = 0; r < nlist; r++)
+	{
+		uint32_t j = qs.probe_order[r];
+
+		ASSERT_TRUE(j < nlist && !seen[j], "each list has one place");
+		seen[j] = true;
+		if (r > 0)
+			ASSERT_TRUE(
+					qs.probe_dists[qs.probe_order[r - 1]] <= qs.probe_dists[j],
+					"in order of exact centroid distance");
+	}
+
+	vs_free(seen);
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* No list improves a top-k that is not full yet, and those lists must not
+ * count towards stopping, or a large k would come back short. */
+TEST(adaptive_probing_fills_the_top_k)
+{
+	uint32_t dim = 32, ngroups = 100, per_group = 20, k = 1000;
+	uint32_t nvecs = ngroups * per_group;
+	float	*vecs  = make_grouped_vectors(ngroups, per_group, dim, 11);
+
+	PrismIndexConfig config = {
+			.nlist		   = ngroups,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	uint32_t nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	PrismQueryStats stats = {0};
+
+	prism_query_set_adaptive_probing(true);
+	uint32_t n = prism_query_execute(
+			&qs,
+			vecs,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+	prism_query_set_adaptive_probing(false);
+
+	ASSERT_EQ(k, n, "k rows come back");
+	ASSERT_TRUE(
+			stats.clusters_scanned > 16,
+			"from more lists than the fewest a scan waits for");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 /*
  * The spilled-reference buffer has a byte budget. A routed cluster past it
  * keeps no reference and is gathered again when scanned, which must give
