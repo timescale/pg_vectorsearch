@@ -436,11 +436,13 @@ vs_topk_insert_unique_payload(
 	Distance ub = distance + error;
 
 	/*
-	 * Prune: lower bound is worse than the threshold. A bound level with
-	 * it is admitted, so a run of rows the estimates cannot separate
-	 * stays whole -- cutting it mid-run hands an arbitrary part of it to
-	 * whatever orders the results. Exact equality needs identical codes
-	 * and identical error, so this admits duplicates rather than merely
+	 * Prune: lower bound is not better than the threshold. A bound level
+	 * with the worst kept one is rejected, except with keep_ties, which
+	 * raises the threshold to admit it (see topk_refresh_threshold). A
+	 * run of rows the estimates cannot separate then stays whole, where
+	 * cutting it mid-run hands an arbitrary part of it to whatever
+	 * orders the results. Exact equality needs identical codes and
+	 * identical error, so keep_ties admits duplicates rather than merely
 	 * close neighbours.
 	 *
 	 * Written NaN-safe: a NaN estimate (e.g. a zero vector normalized for
@@ -492,11 +494,13 @@ vs_topk_insert(VsTopK *topk, Distance distance, Distance error, uint64_t id)
 	Distance ub = distance + error;
 
 	/*
-	 * Prune: lower bound is worse than the threshold. A bound level with
-	 * it is admitted, so a run of rows the estimates cannot separate
-	 * stays whole -- cutting it mid-run hands an arbitrary part of it to
-	 * whatever orders the results. Exact equality needs identical codes
-	 * and identical error, so this admits duplicates rather than merely
+	 * Prune: lower bound is not better than the threshold. A bound level
+	 * with the worst kept one is rejected, except with keep_ties, which
+	 * raises the threshold to admit it (see topk_refresh_threshold). A
+	 * run of rows the estimates cannot separate then stays whole, where
+	 * cutting it mid-run hands an arbitrary part of it to whatever
+	 * orders the results. Exact equality needs identical codes and
+	 * identical error, so keep_ties admits duplicates rather than merely
 	 * close neighbours.
 	 *
 	 * Written NaN-safe: a NaN estimate (e.g. a zero vector normalized for
