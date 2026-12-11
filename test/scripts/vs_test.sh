@@ -27,6 +27,11 @@
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
+# In CI these name the real job's summary and outputs, which a script
+# under test would otherwise write to. A case that checks either one
+# sets it to a file of its own.
+unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT
+
 # A temporary directory for whatever the cases build, removed on exit.
 VS_WORKSPACE="$(mktemp -d)"
 trap 'rm -rf "$VS_WORKSPACE"' EXIT
