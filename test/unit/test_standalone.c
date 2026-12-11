@@ -1528,6 +1528,272 @@ TEST(adaptive_probing_fills_the_top_k)
 	vs_free(vecs);
 }
 
+/* The runs a scan asked its posting storage to read ahead. */
+#define READ_AHEAD_LOG_CAP 256
+
+static BlockNumber g_read_ahead_runs[READ_AHEAD_LOG_CAP];
+static uint32_t	   g_read_ahead_lens[READ_AHEAD_LOG_CAP];
+static uint32_t	   g_read_ahead_nruns;
+
+static void
+log_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
+{
+	(void)self;
+	if (g_read_ahead_nruns < READ_AHEAD_LOG_CAP)
+	{
+		g_read_ahead_runs[g_read_ahead_nruns]	= blkno;
+		g_read_ahead_lens[g_read_ahead_nruns++] = nblocks;
+	}
+}
+
+/*
+ * A scan asks the storage to read ahead the pages that follow each list's
+ * head: one run per list, in the order the lists are scanned, starting on
+ * the page the head links to.
+ */
+TEST(scan_reads_ahead_list_continuations)
+{
+	uint32_t dim = 256, nvecs = 8000, nlist = 20, k = 5, nprobe = 8;
+	float	*vecs = make_vectors(nvecs, dim, 3);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState plain, logged;
+	prism_query_state_init(&plain, &idx->base, k, idx->base.nlist);
+	prism_query_state_init(&logged, &idx->base, k, idx->base.nlist);
+
+	uint32_t n = prism_query_execute(
+			&plain,
+			vecs,
+			k,
+			nprobe,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			NULL);
+
+	VsStorage		   *storage = idx->base.posting_storage;
+	const VsStorageOps *inner	= storage->ops;
+	VsStorageOps		ops		= *inner;
+
+	g_read_ahead_nruns = 0;
+	ops.prefetch_range = log_prefetch_range;
+	storage->ops	   = &ops;
+
+	PrismQueryStats stats = {0};
+	uint32_t		m	  = prism_query_execute(
+			   &logged,
+			   vecs,
+			   k,
+			   nprobe,
+			   VS_DISTANCE_MODE_ASYMMETRIC,
+			   true,
+			   false,
+			   &stats);
+
+	storage->ops = inner;
+
+	ASSERT_EQ(nprobe, stats.clusters_scanned, "nprobe lists are scanned");
+	ASSERT_TRUE(
+			stats.posting_pages_read > nprobe,
+			"and they run past their heads");
+	ASSERT_EQ(nprobe, g_read_ahead_nruns, "a run is read ahead for each");
+
+	for (uint32_t r = 0; r < g_read_ahead_nruns; r++)
+	{
+		uint32_t	j	 = logged.probe_order[r];
+		BlockNumber head = logged.beam_results[j].posting_head;
+		Page		page = vs_storage_read_page(storage, head);
+		BlockNumber next = prism_posting_opaque(page)->next_blkno;
+
+		vs_storage_release_page(storage, head);
+		ASSERT_TRUE(next != InvalidBlockNumber, "a head links to a page");
+		ASSERT_EQ(next, g_read_ahead_runs[r], "which is where its run starts");
+		ASSERT_TRUE(g_read_ahead_lens[r] > 0, "and the run has pages");
+	}
+
+	ASSERT_EQ(n, m, "the rows are the same");
+	for (uint32_t i = 0; i < n; i++)
+		ASSERT_EQ(
+				plain.candidates[plain.result_order[i]].id,
+				logged.candidates[logged.result_order[i]].id,
+				"in the same order");
+
+	prism_query_state_cleanup(&logged);
+	prism_query_state_cleanup(&plain);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* Pages a posting list has after its head. */
+static uint32_t
+continuation_pages(VsStorage *storage, BlockNumber head)
+{
+	uint32_t	pages = 0;
+	BlockNumber blkno = head;
+
+	for (;;)
+	{
+		Page		page = vs_storage_read_page(storage, blkno);
+		BlockNumber next = prism_posting_opaque(page)->next_blkno;
+
+		vs_storage_release_page(storage, blkno);
+		if (next == InvalidBlockNumber)
+			return pages;
+		blkno = next;
+		pages++;
+	}
+}
+
+/*
+ * Read-ahead keeps a window of 64 lists ahead of the scan. The window is
+ * filled before the first list is scanned, with runs of the starting
+ * length. Each list scanned after that lets one more run in, sized from
+ * the lists scanned so far.
+ */
+TEST(scan_reads_ahead_a_rolling_window)
+{
+	uint32_t dim = 128, nvecs = 36000, nlist = 120, k = 5, nprobe = 96;
+	uint32_t window = 64, first_len = 8;
+	float	*vecs = make_vectors(nvecs, dim, 5);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, idx->base.nlist);
+
+	VsStorage		   *storage = idx->base.posting_storage;
+	const VsStorageOps *inner	= storage->ops;
+	VsStorageOps		ops		= *inner;
+
+	g_read_ahead_nruns = 0;
+	ops.prefetch_range = log_prefetch_range;
+	storage->ops	   = &ops;
+
+	PrismQueryStats stats = {0};
+
+	prism_query_execute(
+			&qs,
+			vecs,
+			k,
+			nprobe,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+	storage->ops = inner;
+
+	ASSERT_EQ(nprobe, stats.clusters_scanned, "nprobe lists are scanned");
+	ASSERT_TRUE(nprobe > window, "more than one window of them");
+	ASSERT_EQ(nprobe, g_read_ahead_nruns, "a run is read ahead for each");
+
+	uint32_t longest = 0;
+
+	for (uint32_t r = 0; r < nprobe; r++)
+	{
+		uint32_t	j	  = qs.probe_order[r];
+		BlockNumber head  = qs.beam_results[j].posting_head;
+		uint32_t	pages = continuation_pages(storage, head);
+
+		if (pages > longest)
+			longest = pages;
+	}
+	ASSERT_TRUE(longest > 0, "lists run past their heads");
+	ASSERT_TRUE(
+			longest + longest / 4 + 1 < first_len,
+			"and are shorter than the starting run");
+
+	for (uint32_t r = 0; r < nprobe; r++)
+	{
+		if (r < window)
+			ASSERT_EQ(
+					first_len,
+					g_read_ahead_lens[r],
+					"the first window has the starting length");
+		else
+			ASSERT_TRUE(
+					g_read_ahead_lens[r] <= longest + longest / 4 + 1,
+					"later runs follow the lists scanned");
+	}
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* An adaptive scan reads ahead only the lists it is sure to reach, so one
+ * that stops early has asked for no more runs than it scanned lists. */
+TEST(adaptive_scan_reads_ahead_no_further_than_it_scans)
+{
+	uint32_t dim = 256, ngroups = 40, per_group = 400, k = 5;
+	uint32_t nvecs = ngroups * per_group;
+	float	*vecs  = make_grouped_vectors(ngroups, per_group, dim, 11);
+
+	PrismIndexConfig config = {
+			.nlist		   = ngroups,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	uint32_t nlist = idx->base.nlist;
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	VsStorage		   *storage = idx->base.posting_storage;
+	const VsStorageOps *inner	= storage->ops;
+	VsStorageOps		ops		= *inner;
+
+	g_read_ahead_nruns = 0;
+	ops.prefetch_range = log_prefetch_range;
+	storage->ops	   = &ops;
+
+	PrismQueryStats stats = {0};
+
+	prism_query_set_adaptive_probing(true);
+	prism_query_execute(
+			&qs,
+			vecs,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+	prism_query_set_adaptive_probing(false);
+	storage->ops = inner;
+
+	ASSERT_TRUE(stats.stopped_early, "the scan stops early");
+	ASSERT_TRUE(g_read_ahead_nruns > 0, "having read ahead");
+	ASSERT_TRUE(
+			g_read_ahead_nruns <= stats.clusters_scanned,
+			"no more runs than the lists it scanned");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 /*
  * The spilled-reference buffer has a byte budget. A routed cluster past it
  * keeps no reference and is gathered again when scanned, which must give
