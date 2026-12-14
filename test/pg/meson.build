@@ -47,6 +47,7 @@ else
       'index_stats',
       'split',
       'posting_reference_float32',
+      'table_am',
     ]
 
     # Test-only SQL entry points (extra introspection the extension

@@ -212,10 +212,11 @@ typedef size_t Size;
 
 /*
  * Standalone Relation: the parallel build's "heap" carries the in-memory
- * vector array it scans; its "index" carries a live page count so the few
- * RelationGetNumberOfBlocks() call sites resolve. The shared driver never
- * dereferences a Relation directly — the standalone back-end opens these out
- * of its shared state — so only RelationGetNumberOfBlocks needs the fields.
+ * vector array it scans; its "index" carries a live page count for the
+ * RelationGetNumberOfBlocks() call sites, which all measure the index. The
+ * shared driver never dereferences a Relation directly — the standalone
+ * back-end opens these out of its shared state — so only
+ * RelationGetNumberOfBlocks needs the fields.
  */
 typedef struct RelationData
 {
@@ -230,17 +231,9 @@ typedef struct RelationData *Relation;
 static inline BlockNumber
 RelationGetNumberOfBlocks(Relation rel)
 {
-	if (rel->page_count != NULL)
-		return (BlockNumber)*rel->page_count;
-
-	/*
-	 * Heap: report a block count from which the build's row estimate
-	 * (blocks * BLCKSZ / bytes-per-tuple) recovers the true vector count.
-	 */
-	uint64_t bytes_per_tuple = (uint64_t)rel->dim * sizeof(float) + 32;
-	return (BlockNumber)(((uint64_t)rel->nvecs * bytes_per_tuple + BLCKSZ -
-						  1) /
-						 BLCKSZ);
+	/* Only the index is ever measured: the build reads the heap's rows, not
+	 * its size. */
+	return (BlockNumber)*rel->page_count;
 }
 
 /*

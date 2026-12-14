@@ -472,8 +472,8 @@ prism_pbuild_setup_shared(
 	 *
 	 * Bound it by maintenance_work_mem: that is the build's memory budget and
 	 * the knob operators already raise for large index builds. When the budget
-	 * is smaller than the ideal the stride sampler simply draws a coarser (but
-	 * still uniform) subsample to fit. estimate_rel_size() caps it to the rows
+	 * is smaller than the ideal the reservoir simply keeps a smaller (but
+	 * still uniform) sample to fit. estimate_rel_size() caps it to the rows
 	 * that actually exist so small tables don't over-allocate; it is only a
 	 * hint -- the budget is the hard bound, so an inaccurate estimate cannot
 	 * over-commit shared memory.

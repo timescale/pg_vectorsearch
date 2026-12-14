@@ -200,7 +200,8 @@ typedef struct PrismBuildShared
 /* ----------------------------------------------------------------
  * K-means sampling: per-worker sample slots in DSM
  *
- * Layout: [sample_counts[nparticipants]] [rows_seen[nparticipants]] then
+ * Layout: [sample_counts[nparticipants]] [rows_seen[nparticipants]]
+ *         [candidates[nparticipants]] then
  *         [samples[worker_id][max_per_worker * dim]] packed.
  * ---------------------------------------------------------------- */
 
@@ -213,7 +214,8 @@ typedef struct PrismDsmSamples
 	 * seen[nparticipants] (live rows the sampling scan visited; kept < seen
 	 * means the sample is a strict subset of the table -- 64-bit, since a
 	 * participant's scan share is unbounded and a wrapped counter would
-	 * silently flip the refine gate), then the per-worker sample blocks
+	 * silently flip the refine gate), then candidates[nparticipants] (rows
+	 * each reservoir drew from), then the per-worker sample blocks
 	 * (samples[worker][max_per_worker * dim]) packed right after. */
 	uint32_t counts[];
 } PrismDsmSamples;
@@ -230,11 +232,18 @@ prism_dsm_sample_seen(PrismDsmSamples *s)
 	return (uint64_t *)MAXALIGN(s->counts + s->nparticipants);
 }
 
+static inline uint64_t *
+prism_dsm_sample_candidates(PrismDsmSamples *s)
+{
+	return prism_dsm_sample_seen(s) + s->nparticipants;
+}
+
 static inline float *
 prism_dsm_worker_samples(PrismDsmSamples *s, int worker_id)
 {
-	/* The sample blocks begin after counts[] and seen[]. */
-	float *samples = (float *)(prism_dsm_sample_seen(s) + s->nparticipants);
+	/* The sample blocks begin after counts[], seen[] and candidates[]. */
+	float *samples = (float *)(prism_dsm_sample_candidates(s) +
+							   s->nparticipants);
 	return samples + (size_t)worker_id * s->max_per_worker * s->dim;
 }
 
@@ -245,7 +254,7 @@ prism_dsm_samples_size(
 	Size sz = offsetof(PrismDsmSamples, counts);
 	sz += (Size)nparticipants * sizeof(uint32_t);
 	sz = MAXALIGN(sz);
-	sz += (Size)nparticipants * sizeof(uint64_t);
+	sz += (Size)nparticipants * 2 * sizeof(uint64_t);
 	sz += (Size)nparticipants * max_per_worker * dim * sizeof(float);
 	return sz;
 }
@@ -440,10 +449,10 @@ typedef struct SampleCbState
 {
 	float		  *samples;
 	uint32_t	   count;
-	uint64_t	   seen;
+	uint64_t	   seen;	   /* rows scanned */
+	uint64_t	   candidates; /* rows eligible for the sample */
 	uint32_t	   max_samples;
-	uint32_t	   stride;
-	uint32_t	   stride_counter;
+	uint64_t	   rng; /* reservoir draws */
 	Dimension	   dim;
 	DistanceMetric metric;
 } SampleCbState;
@@ -456,6 +465,14 @@ typedef struct SampleCbState
  */
 extern void
 prism_sample_cb(void *state, ItemPointerData tid, const float *vec);
+
+/*
+ * Trim the participants' samples so that every candidate row had the same
+ * chance of reaching the pool. Leader-only, between the sampling scan and
+ * the first read of the pool.
+ */
+extern void
+prism_pbuild_balance_samples(PrismDsmSamples *dsm_samples, uint64_t seed);
 
 extern void prism_km_assign_and_accumulate(
 		const float	  *samples,

@@ -60,6 +60,7 @@ unit_test_sources = files(
   'test_platform.c',
   'test_rabitq.c',
   'test_soar.c',
+  'test_sample_cb.c',
   'test_sortseam.c',
   'test_standalone.c',
   'test_routing_tree.c',

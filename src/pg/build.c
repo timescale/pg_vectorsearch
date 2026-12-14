@@ -39,10 +39,14 @@
 #include <access/tableam.h>
 #include <access/xloginsert.h>
 #include <catalog/index.h>
+#include <catalog/pg_am.h>
 #include <common/pg_prng.h>
+#include <executor/executor.h>
 #include <math.h>
 #include <miscadmin.h>
 #include <portability/instr_time.h>
+#include <storage/procarray.h>
+#include <storage/read_stream.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/sampling.h>
@@ -137,6 +141,7 @@ typedef struct PrismBuildState
 	float *samples;		/* [max_samples * dim] row-major */
 	int	   nsamples;	/* current sample count */
 	int	   max_samples; /* target sample count */
+	double rows_seen;	/* rows offered to the reservoir */
 	double rowstoskip;	/* reservoir sampling state */
 
 	ReservoirStateData rstate;
@@ -175,89 +180,151 @@ typedef struct PrismBuildState
  * Sampling
  * ---------------------------------------------------------------- */
 
+/*
+ * Offer one sampled row's indexed value to the reservoir.
+ *
+ * The first max_samples rows fill it; after that each row replaces a random
+ * sample when Vitter's algorithm stops skipping (see utils/misc/sampling.c),
+ * so the reservoir is always a uniform sample of the rows offered so far. The
+ * slot is picked before the vector is read, so a row the reservoir passes over
+ * is never detoasted or converted.
+ */
 static void
-sample_callback(
-		Relation	index,
-		ItemPointer tid,
-		Datum	   *values,
-		bool	   *isnull,
-		bool		tuple_is_alive,
-		void	   *state)
+sample_offer(PrismBuildState *bs, Datum value)
 {
-	PrismBuildState *bs = (PrismBuildState *)state;
-
-	(void)index;
-	(void)tid;
-	(void)tuple_is_alive;
-
-	if (isnull[0])
-		return;
-
-	MemoryContext old_ctx = MemoryContextSwitchTo(bs->tmp_ctx);
-
-	Dimension	 dim		= bs->params.dim;
-	Vec32Ref	 vref		= vec32_read(&bs->input, values[0]);
-	const float *src		= vref.data;
-	const size_t vec_nbytes = (size_t)dim * sizeof(float);
+	int slot = -1;
 
 	if (bs->nsamples < bs->max_samples)
-	{
-		memcpy(bs->samples + (size_t)bs->nsamples * dim, src, vec_nbytes);
-		bs->nsamples++;
-	}
+		slot = bs->nsamples++;
 	else
 	{
 		if (bs->rowstoskip < 0)
 			bs->rowstoskip = reservoir_get_next_S(
-					&bs->rstate, bs->nsamples, bs->max_samples);
+					&bs->rstate, bs->rows_seen, bs->max_samples);
 
 		if (bs->rowstoskip <= 0)
 		{
-			int k = (int)(bs->max_samples *
-						  sampler_random_fract(&bs->rstate.randstate));
-			Assert(k >= 0 && k < bs->max_samples);
-			memcpy(bs->samples + (size_t)k * dim, src, vec_nbytes);
+			slot = (int)(bs->max_samples *
+						 sampler_random_fract(&bs->rstate.randstate));
+			Assert(slot >= 0 && slot < bs->max_samples);
 		}
 		bs->rowstoskip -= 1;
-		bs->nsamples++;
 	}
+	bs->rows_seen += 1;
 
+	if (slot < 0)
+		return;
+
+	MemoryContext old_ctx = MemoryContextSwitchTo(bs->tmp_ctx);
+	Dimension	  dim	  = bs->params.dim;
+	Vec32Ref	  vref	  = vec32_read(&bs->input, value);
+
+	memcpy(bs->samples + (size_t)slot * dim,
+		   vref.data,
+		   (size_t)dim * sizeof(float));
 	MemoryContextSwitchTo(old_ctx);
 	MemoryContextReset(bs->tmp_ctx);
 }
 
+/* The read stream's next block: the next one the block sampler picks. */
+static BlockNumber
+sample_next_block(
+		ReadStream *stream, void *callback_private_data, void *per_buffer_data)
+{
+	BlockSamplerData *sampler = callback_private_data;
+
+	(void)stream;
+	(void)per_buffer_data;
+
+	return BlockSampler_HasMore(sampler) ? BlockSampler_Next(sampler)
+										 : InvalidBlockNumber;
+}
+
+/*
+ * Collect the training sample: a reservoir sample of the table's rows, drawn
+ * the way ANALYZE draws one.
+ *
+ * About max_samples blocks are picked at random and the table access method
+ * returns the live rows of each, so only a fraction of a large table is read.
+ * The blocks are the access method's own: what RelationGetNumberOfBlocks()
+ * counts for it and what it returns for each is up to it, so this works for
+ * any access method that supports ANALYZE.
+ *
+ * Those rows come as table rows, not index tuples, so the index's column (or
+ * expression) is computed here, and rows a partial index leaves out are
+ * skipped, as an index build's own scan would.
+ */
 static void
 sample_rows(PrismBuildState *bs)
 {
-	BlockNumber		 totalblocks = RelationGetNumberOfBlocks(bs->heap);
-	BlockSamplerData bsampler;
+	Relation			 heap	   = bs->heap;
+	IndexInfo			*ii		   = bs->index_info;
+	BufferAccessStrategy strategy  = GetAccessStrategy(BAS_BULKREAD);
+	EState				*estate	   = CreateExecutorState();
+	ExprContext			*econtext  = GetPerTupleExprContext(estate);
+	TupleTableSlot		*slot	   = table_slot_create(heap, NULL);
+	ExprState			*predicate = ExecPrepareQual(ii->ii_Predicate, estate);
+	BlockSamplerData	 sampler;
+	Datum				 values[INDEX_MAX_KEYS];
+	bool				 isnull[INDEX_MAX_KEYS];
+	double				 liverows = 0;
+	double				 deadrows = 0;
 
-	bs->rowstoskip = -1;
+#if PG_VERSION_NUM < 190000
+	TransactionId oldest_xmin = GetOldestNonRemovableTransactionId(heap);
+#endif
+
+	econtext->ecxt_scantuple = slot;
+	bs->rows_seen			 = 0;
+	bs->rowstoskip			 = -1;
 
 	BlockSampler_Init(
-			&bsampler,
-			totalblocks,
+			&sampler,
+			RelationGetNumberOfBlocks(heap),
 			bs->max_samples,
 			pg_prng_uint32(&pg_global_prng_state));
 	reservoir_init_selection_state(&bs->rstate, bs->max_samples);
 
-	while (BlockSampler_HasMore(&bsampler))
-	{
-		BlockNumber targblock = BlockSampler_Next(&bsampler);
+	TableScanDesc scan	 = table_beginscan_analyze(heap);
+	ReadStream	 *stream = read_stream_begin_relation(
+			  READ_STREAM_MAINTENANCE | READ_STREAM_USE_BATCHING,
+			  strategy,
+			  heap,
+			  MAIN_FORKNUM,
+			  sample_next_block,
+			  &sampler,
+			  0);
 
-		table_index_build_range_scan(
-				bs->heap,
-				bs->index,
-				bs->index_info,
-				false,
-				true,
-				false,
-				targblock,
-				1,
-				sample_callback,
-				(void *)bs,
-				NULL);
+	while (table_scan_analyze_next_block(scan, stream))
+	{
+		CHECK_FOR_INTERRUPTS();
+
+#if PG_VERSION_NUM < 190000
+		while (table_scan_analyze_next_tuple(
+				scan, oldest_xmin, &liverows, &deadrows, slot))
+#else
+		while (table_scan_analyze_next_tuple(scan, &liverows, &deadrows, slot))
+#endif
+		{
+			if (predicate == NULL || ExecQual(predicate, econtext))
+			{
+				FormIndexDatum(ii, slot, estate, values, isnull);
+				if (!isnull[0])
+					sample_offer(bs, values[0]);
+			}
+			ResetExprContext(econtext);
+		}
 	}
+
+	read_stream_end(stream);
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	FreeAccessStrategy(strategy);
+
+	/* The expression and predicate states lived in the freed EState. */
+	ii->ii_ExpressionsState = NIL;
+	ii->ii_PredicateState	= NULL;
 }
 
 /* ----------------------------------------------------------------
@@ -615,12 +682,25 @@ resolve_build_params(
  * vector column holds ~2 rows per page where the TOAST assumption
  * predicts ~128 (overcounting 64x -- and the automatic partition count
  * inherits the error, sharding the index into starved clusters).
+ *
+ * Only heap pages can be read this way, so other table access methods
+ * give their own estimate.
  */
 double
 prism_estimate_heap_tuples(Relation heap)
 {
 	if (heap->rd_rel->reltuples > 0)
 		return heap->rd_rel->reltuples;
+
+	if (heap->rd_rel->relam != HEAP_TABLE_AM_OID)
+	{
+		BlockNumber pages;
+		double		tuples;
+		double		allvisfrac;
+
+		table_relation_estimate_size(heap, NULL, &pages, &tuples, &allvisfrac);
+		return Max(tuples, 0);
+	}
 
 	BlockNumber nblocks = RelationGetNumberOfBlocks(heap);
 	if (nblocks == 0)
@@ -692,9 +772,6 @@ sample_for_build(
 	bs->samples	 = palloc((size_t)bs->max_samples * vec_nbytes);
 
 	sample_rows(bs);
-
-	if (bs->nsamples > bs->max_samples)
-		bs->nsamples = bs->max_samples;
 
 	if (bs->params.metric == DISTANCE_COSINE)
 	{

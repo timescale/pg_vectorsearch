@@ -19,6 +19,7 @@
 
 #include <access/generic_xlog.h>
 #include <access/relation.h>
+#include <access/tableam.h>
 #include <catalog/pg_am_d.h>
 #include <commands/defrem.h>
 #include <fmgr.h>
@@ -227,4 +228,104 @@ vs_test_set_meta_flags(PG_FUNCTION_ARGS)
 	relation_close(index, ShareUpdateExclusiveLock);
 
 	PG_RETURN_VOID();
+}
+
+/*
+ * A table access method other than heap: it stores rows as heap does, but
+ * cannot build an index from a block range, like a table access method
+ * whose blocks do not hold all of its rows, and estimates its size its own
+ * way. Its TOAST tables are heaps.
+ */
+static TableAmRoutine noblock_methods;
+
+/* The row count it always estimates, whatever the table holds. */
+#define NOBLOCK_ESTIMATED_ROWS 100000
+
+static void
+noblock_relation_estimate_size(
+		Relation	 rel,
+		int32		*attr_widths,
+		BlockNumber *pages,
+		double		*tuples,
+		double		*allvisfrac)
+{
+	(void)attr_widths;
+
+	*pages		= RelationGetNumberOfBlocks(rel);
+	*tuples		= NOBLOCK_ESTIMATED_ROWS;
+	*allvisfrac = 0;
+}
+
+static Oid
+noblock_relation_toast_am(Relation rel)
+{
+	(void)rel;
+	return HEAP_TABLE_AM_OID;
+}
+
+static double
+noblock_index_build_range_scan(
+		Relation		   table_rel,
+		Relation		   index_rel,
+		IndexInfo		  *index_info,
+		bool			   allow_sync,
+		bool			   anyvisible,
+		bool			   progress,
+		BlockNumber		   start_blockno,
+		BlockNumber		   numblocks,
+		IndexBuildCallback callback,
+		void			  *callback_state,
+		TableScanDesc	   scan)
+{
+	const TableAmRoutine *methods = table_rel->rd_tableam;
+	double				  ntuples = 0;
+
+	if (start_blockno != 0 || numblocks != InvalidBlockNumber)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot build an index from a block range")));
+
+	/* Heap's build scans with heap_getnext(), which checks for heap's
+	 * routine. */
+	table_rel->rd_tableam = GetHeapamTableAmRoutine();
+	PG_TRY();
+	{
+		ntuples = GetHeapamTableAmRoutine()->index_build_range_scan(
+				table_rel,
+				index_rel,
+				index_info,
+				allow_sync,
+				anyvisible,
+				progress,
+				start_blockno,
+				numblocks,
+				callback,
+				callback_state,
+				scan);
+	}
+	PG_FINALLY();
+	{
+		table_rel->rd_tableam = methods;
+	}
+	PG_END_TRY();
+
+	return ntuples;
+}
+
+PG_FUNCTION_INFO_V1(vs_test_noblock_tam_handler);
+
+Datum
+vs_test_noblock_tam_handler(PG_FUNCTION_ARGS)
+{
+	if (noblock_methods.type != T_TableAmRoutine)
+	{
+		noblock_methods					  = *GetHeapamTableAmRoutine();
+		noblock_methods.relation_toast_am = noblock_relation_toast_am;
+		noblock_methods.index_build_range_scan =
+				noblock_index_build_range_scan;
+		noblock_methods.relation_estimate_size =
+				noblock_relation_estimate_size;
+	}
+
+	PG_RETURN_POINTER(&noblock_methods);
 }

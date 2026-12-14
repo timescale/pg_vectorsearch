@@ -12,6 +12,7 @@
 #include "algo/vecops.h"
 #include "core/injection.h"
 #include "core/memory.h"
+#include "core/rng.h"
 #include "index/centroid_page.h"
 #include "index/posting_build.h"
 #include "index/posting_page.h"
@@ -59,20 +60,6 @@ static inline const float *
 centroid_at(const float *centroids, uint32_t j, Dimension dim)
 {
 	return centroids + (size_t)j * dim;
-}
-
-/*
- * Deterministic draws for the reservoir. splitmix64: a few operations, and
- * seeded from the split's own seed so a given list samples the same way twice.
- * Choosing which sampled point to displace does not need more than this.
- */
-static inline uint64_t
-splitmix64_next(uint64_t *state)
-{
-	uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
-	z		   = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-	z		   = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-	return z ^ (z >> 31);
 }
 
 /* The head's own idea of how many entries the list holds. Only an estimate for
@@ -338,7 +325,7 @@ sample_one_vector(void *state, ItemPointerData tid)
 	{
 		/* Full: this entry takes a slot with probability cap/eligible, which
 		 * leaves every eligible entry equally likely to be in the sample. */
-		uint64_t j = splitmix64_next(&s->rng) % ((uint64_t)s->eligible + 1);
+		uint64_t j = vs_splitmix64_next(&s->rng) % ((uint64_t)s->eligible + 1);
 		if (j < s->cap)
 			memcpy(s->vecs + j * dim, s->one, (size_t)dim * sizeof(float));
 	}

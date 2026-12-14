@@ -42,6 +42,7 @@
 #include "algo/vecops.h"
 #include "core/log.h"
 #include "core/memory.h"
+#include "core/rng.h"
 #include "index/build_progress.h"
 #include "index/index_build.h"
 #include "index/parallel_build.h"
@@ -51,9 +52,9 @@
 /* ----------------------------------------------------------------
  * Phase 1: Sampling callback
  *
- * Collects vectors into a per-worker sample slot (stride-subsampled,
- * normalized for cosine). Initial centroids are seeded later by the
- * leader from the pooled samples.
+ * Collects a reservoir sample of the vectors a participant scans into its
+ * sample slot, normalized for cosine. Initial centroids are seeded later by
+ * the leader from the pooled samples.
  * ---------------------------------------------------------------- */
 
 void
@@ -70,38 +71,115 @@ prism_sample_cb(void *state, ItemPointerData tid, const float *vec)
 	if ((sc->seen & 1023) == 0)
 		prism_build_progress_incr_tuples(1024);
 
-	/* Stride-based subsampling */
-	if (sc->stride_counter > 0)
-	{
-		sc->stride_counter--;
+	/*
+	 * Zero-norm vectors are left out of the sample under cosine: they carry
+	 * no direction, so they sit at the origin -- equidistant from every real
+	 * point -- and k-means drags centroids toward them, warping the encode
+	 * references (and so the distance estimates) for every vector in the
+	 * affected subtree. They stay in the posting lists like any other row;
+	 * they just don't get a vote on the clustering. They are rejected before
+	 * the reservoir draw and not counted as candidates, so a run of them
+	 * does not change the odds of the rows that follow.
+	 */
+	bool cosine = sc->metric == DISTANCE_COSINE;
+
+	if (cosine && vs_vector_is_zero(vec, sc->dim))
 		return;
-	}
-	sc->stride_counter = sc->stride - 1;
+
+	/*
+	 * Reservoir sampling (Algorithm R): the first max_samples candidates
+	 * fill the slot, and each later one replaces a random sample with
+	 * probability max_samples / candidates. Every candidate the participant
+	 * scans is then equally likely to be kept, however many rows the table
+	 * turns out to have.
+	 */
+	sc->candidates++;
+
+	uint32_t pos = sc->count;
 
 	if (sc->count >= sc->max_samples)
-		return;
+	{
+		uint64_t j = vs_splitmix64_next(&sc->rng) % sc->candidates;
+
+		if (j >= sc->max_samples)
+			return;
+		pos = (uint32_t)j;
+	}
 
 	Dimension dim  = sc->dim;
-	float	 *dest = sc->samples + (size_t)sc->count * dim;
+	float	 *dest = sc->samples + (size_t)pos * dim;
 
-	/* Normalize for cosine. Zero-norm vectors are dropped from the
-	 * sample: they carry no direction, so under cosine they sit at the
-	 * origin -- equidistant from every real point -- and k-means drags
-	 * centroids toward them, warping the encode references (and so the
-	 * distance estimates) for every vector in the affected subtree.
-	 * They stay in the posting lists like any other row; they just
-	 * don't get a vote on the clustering. The check runs on the source
-	 * so a dropped vector costs no copy, and the scale writes straight
-	 * into the sample slot, normalizing and copying in one pass. */
-	if (sc->metric == DISTANCE_COSINE)
-	{
-		if (!vs_l2_normalize_to(vec, dest, dim))
-			return;
-	}
+	/* For cosine the scale writes straight into the sample slot,
+	 * normalizing and copying in one pass. */
+	if (cosine)
+		(void)vs_l2_normalize_to(vec, dest, dim);
 	else
 		memcpy(dest, vec, dim * sizeof(float));
 
-	sc->count++;
+	if (pos == sc->count)
+		sc->count++;
+}
+
+/*
+ * Balance the pooled sample across participants. A participant keeps at
+ * most max_samples of its candidates, so one that drew from fewer rows keeps
+ * each of them at a higher rate. Pooled as they are, its rows would get a
+ * larger share of the training set than they have in the table. The lowest
+ * rate becomes the pool's rate, and every other participant keeps a random
+ * subset of its sample sized to match. A fractional size is rounded up with
+ * a probability equal to the fraction, so a participant too small to keep
+ * a whole row still has each row kept at the pool's rate.
+ */
+void
+prism_pbuild_balance_samples(PrismDsmSamples *dsm_samples, uint64_t seed)
+{
+	uint32_t	   *counts		  = prism_dsm_sample_counts(dsm_samples);
+	const uint64_t *candidates	  = prism_dsm_sample_candidates(dsm_samples);
+	int				nparticipants = (int)dsm_samples->nparticipants;
+	Dimension		dim			  = dsm_samples->dim;
+	const size_t	vec_nbytes	  = (size_t)dim * sizeof(float);
+	double			rate		  = 1.0;
+
+	for (int t = 0; t < nparticipants; t++)
+		if (candidates[t] > counts[t])
+			rate = fmin(rate, (double)counts[t] / (double)candidates[t]);
+
+	if (rate >= 1.0)
+		return;
+
+	float *tmp = vs_alloc(vec_nbytes);
+
+	for (int t = 0; t < nparticipants; t++)
+	{
+		double target = fmin((double)counts[t], rate * (double)candidates[t]);
+		uint32_t keep = (uint32_t)target;
+		double	 draw = (double)(vs_splitmix64_next(&seed) >> 11) * 0x1.0p-53;
+		float	*samples = prism_dsm_worker_samples(dsm_samples, t);
+
+		if (draw < target - (double)keep)
+			keep++;
+
+		/* The kept rows must be a random subset, not a prefix: the rows
+		 * that first filled a reservoir still sit in their original slots.
+		 * A partial Fisher-Yates shuffle moves a random subset to the
+		 * front. */
+		for (uint32_t i = 0; i < keep && keep < counts[t]; i++)
+		{
+			uint32_t j = i + (uint32_t)(vs_splitmix64_next(&seed) %
+										(counts[t] - i));
+
+			if (j == i)
+				continue;
+			float *a = samples + (size_t)i * dim;
+			float *b = samples + (size_t)j * dim;
+			memcpy(tmp, a, vec_nbytes);
+			memcpy(a, b, vec_nbytes);
+			memcpy(b, tmp, vec_nbytes);
+		}
+		counts[t] = keep;
+	}
+
+	vs_free(tmp);
 }
 
 /* ----------------------------------------------------------------
@@ -359,26 +437,21 @@ prism_pbuild_exec_sampling(
 {
 	Dimension dim = shared->dim;
 
-	/* Stride to subsample ~max_samples_per_worker from this participant's
-	 * share of the heap. */
-	double est_rows = RelationGetNumberOfBlocks(heap) *
-					  (BLCKSZ / (double)(dim * sizeof(float) + 32));
-	double	 est_per = est_rows / shared->nparticipants;
-	uint32_t stride	 = 1;
-	if (est_per > shared->max_samples_per_worker)
-		stride = (uint32_t)(est_per / shared->max_samples_per_worker);
-	if (stride < 1)
-		stride = 1;
-
+	/*
+	 * Each participant keeps a reservoir of the rows it scans. The leader
+	 * balances them before clustering their union, since participants need
+	 * not scan equal shares of the table.
+	 */
 	SampleCbState sc = {
 			.samples = prism_dsm_worker_samples(dsm_samples, participant_id),
 			.count	 = 0,
 			.seen	 = 0,
-			.max_samples	= shared->max_samples_per_worker,
-			.stride			= stride,
-			.stride_counter = 0,
-			.dim			= dim,
-			.metric			= shared->metric,
+			.candidates	 = 0,
+			.max_samples = shared->max_samples_per_worker,
+			.rng		 = shared->rabitq_seed ^
+				   ((uint64_t)(participant_id + 1) << 32),
+			.dim	= dim,
+			.metric = shared->metric,
 	};
 
 	/* progress: only the leader (participant 0) drives the PG progress view.
@@ -394,8 +467,9 @@ prism_pbuild_exec_sampling(
 			prism_sample_cb,
 			&sc);
 
-	prism_dsm_sample_counts(dsm_samples)[participant_id] = sc.count;
-	prism_dsm_sample_seen(dsm_samples)[participant_id]	 = sc.seen;
+	prism_dsm_sample_counts(dsm_samples)[participant_id]	 = sc.count;
+	prism_dsm_sample_seen(dsm_samples)[participant_id]		 = sc.seen;
+	prism_dsm_sample_candidates(dsm_samples)[participant_id] = sc.candidates;
 
 	/* Flush the sub-batch remainder so the participant's contribution to
 	 * the progress view is exact. Zero when the share divided evenly into
@@ -434,6 +508,10 @@ prism_pbuild_exec_kmeans(
 	 */
 	if (participant_id == 0)
 	{
+		/* The other participants wait at the barrier below and have not
+		 * read their sample counts yet. */
+		prism_pbuild_balance_samples(dsm_samples, shared->rabitq_seed);
+
 		uint32_t total_ns = 0;
 		for (int t = 0; t < nparticipants; t++)
 			total_ns += prism_dsm_sample_counts(dsm_samples)[t];
