@@ -5,6 +5,7 @@
  * platform.c - Platform abstraction implementation
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "platform.h"
@@ -13,9 +14,12 @@
 int vs_standalone_quiet = 0;
 #endif
 
-/* Cached SIMD capabilities (computed once) */
-static SimdCapability g_simd_caps	  = SIMD_NONE;
-static bool			  g_simd_detected = false;
+/*
+ * Cached SIMD capabilities (computed once). Atomic because threads racing
+ * the first call all store the same result here.
+ */
+static _Atomic(SimdCapability) g_simd_caps	   = SIMD_NONE;
+static _Atomic(bool)		   g_simd_detected = false;
 
 /* Override mask for testing/benchmarking (0xFFFFFFFF = no override) */
 static uint32_t g_simd_override = 0xFFFFFFFF;
@@ -218,12 +222,11 @@ vs_detect_simd(void)
 
 	/* Apply override mask if set */
 	if (g_simd_override != 0xFFFFFFFF)
-		g_simd_caps = detected & g_simd_override;
-	else
-		g_simd_caps = detected;
+		detected &= g_simd_override;
 
+	g_simd_caps		= detected;
 	g_simd_detected = true;
-	return g_simd_caps;
+	return detected;
 }
 
 void

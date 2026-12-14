@@ -57,7 +57,8 @@ meson setup builddir-bench -Dnative=true
                     Public API (distance.h)
               vs_distance_l2(), vs_distance_ip()
                               │
-                        IFUNC resolver
+                   function pointers set
+                    by vs_distance_init()
                               │
         ┌─────────────────────┼─────────────────────┐
         ▼                     ▼                     ▼
@@ -75,7 +76,7 @@ meson setup builddir-bench -Dnative=true
 ### Dispatch Priority
 
 In `simd=full` mode:
-1. Check CPU capabilities at load time (via IFUNC)
+1. Check CPU capabilities once, in `vs_distance_init()`
 2. Select hand-optimized implementation if available (AVX-512 > AVX2 > NEON)
 3. Fall back to compiler-vectorized baseline otherwise
 
@@ -216,33 +217,26 @@ compiled as a separate library with `-mfpu=neon` to handle this case.
 
 ## Runtime Dispatch
 
-### IFUNC (Zero Overhead)
-
-On GNU systems, IFUNC provides zero-overhead dispatch:
-
-```c
-Distance vs_distance_l2(Vec32Ref a, Vec32Ref b)
-    __attribute__((ifunc("resolve_distance_l2")));
-```
-
-The resolver runs once at program load, binding the symbol directly to
-the selected implementation.
-
-### Function Pointer Fallback
-
-For non-GNU systems or testing, function pointers provide equivalent
-functionality with minimal overhead (~1 indirect call):
+`vs_distance_init()` detects the CPU once and points each entry point's
+function pointer at the selected kernel. The PostgreSQL module calls it
+from `_PG_init()`, and the standalone library when it creates an index;
+the entry points initialize lazily for any caller that gets there first.
+A call costs one indirect call:
 
 ```c
-static DistanceFn g_distance_l2_fn = NULL;
+static _Atomic(DistanceFn) g_distance_l2_fn = NULL;
 
 Distance vs_distance_l2(Vec32Ref a, Vec32Ref b)
 {
     if (vs_unlikely(!g_initialized))
         vs_distance_init();
-    return g_distance_l2_fn(a, b);
+    DistanceFn distance_fn = g_distance_l2_fn;
+    return distance_fn(a, b);
 }
 ```
+
+The pointers and the flag are atomic, so threads that race the first call
+can all run the initialization. Each stores the same kernels.
 
 ## Benchmarking
 
@@ -351,7 +345,7 @@ would add:
 
 1. `distance_sve.c` with `#pragma GCC target("sve")`
 2. Runtime detection via `getauxval(AT_HWCAP)`
-3. IFUNC resolver selecting SVE > NEON > compiler
+3. `vs_distance_init()` selecting SVE > NEON > compiler
 
 ### Additional Optimizations
 
