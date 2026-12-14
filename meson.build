@@ -86,12 +86,7 @@ if get_option('b_coverage')
   config_data.set('VS_COVERAGE', 1)
 endif
 
-# Disable ifuncs in sanitizer builds - the ifunc resolver runs before the
-# sanitizer runtime is initialized, causing crashes on instrumented globals
 sanitize_opt = get_option('b_sanitize')
-if sanitize_opt != 'none'
-  config_data.set('VS_SANITIZER', 1)
-endif
 
 # CBLAS library (optional, for optimized matrix operations)
 # Detected early so VS_HAVE_CBLAS can be set in config header
@@ -764,17 +759,10 @@ if build_pg_extension
     endif
   endif
 
-  # Disable the manual IFUNC distance dispatch in the PostgreSQL build.
-  # PostgreSQL dlopens extensions with RTLD_NOW, so IFUNC resolvers run during
-  # ELF relocation; resolve_distance_*() calls vs_detect_simd() in another TU
-  # through a GOT entry that is not yet relocated, crashing the backend on
-  # CREATE EXTENSION (glibc-relocation-order dependent). The function-pointer
-  # fallback dispatches lazily on first call instead, with equivalent cost.
   # -isystem: PostgreSQL headers are third-party — their warnings (e.g.
   # -Wunused-parameter on inline ilist.h helpers with newer GCC) are not
   # ours to fix and must not gate our werror builds.
-  vs_pg_cflags = ['-isystem' + pg_includedir_server, '-DVS_DISABLE_IFUNC'] \
-    + pg_cflags
+  vs_pg_cflags = ['-isystem' + pg_includedir_server] + pg_cflags
 
   vs_pg_lib = static_library('vs_pg',
     vs_pg_core_sources + vs_pg_simd_sources,

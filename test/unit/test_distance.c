@@ -16,6 +16,9 @@
 #include "vs_config.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1146,6 +1149,86 @@ TEST(force_compiler_implementation)
 
 	/* Restore auto-detection */
 	reinit_distance_with_simd(0xFFFFFFFF);
+}
+
+/*
+ * Concurrent cold start: threads that all make the first distance call at
+ * once each initialize the dispatch and must still get the right answer.
+ */
+
+#define COLD_START_THREADS 8
+#define COLD_START_ROUNDS  50
+
+typedef struct ColdStartArg
+{
+	_Atomic(bool) *start;
+	Distance	   l2;
+	Distance	   ip;
+	Distance	   batch_l2;
+	int			   batch_ret;
+} ColdStartArg;
+
+static void *
+cold_start_worker(void *ptr)
+{
+	ColdStartArg *arg	   = ptr;
+	float		  a_data[] = {1.0f, 2.0f, 3.0f};
+	float		  b_data[] = {4.0f, 5.0f, 6.0f};
+	Vec32Ref	  a		   = {.data = a_data, .dim = 3};
+	Vec32Ref	  b		   = {.data = b_data, .dim = 3};
+
+	while (!atomic_load(arg->start))
+		sched_yield();
+
+	arg->l2		   = vs_distance_l2(a, b);
+	arg->ip		   = vs_distance_ip(a, b);
+	arg->batch_ret = vs_distance_batch_l2(a, b_data, 1, 3, &arg->batch_l2);
+	return NULL;
+}
+
+TEST(concurrent_cold_start)
+{
+	for (int round = 0; round < COLD_START_ROUNDS; round++)
+	{
+		pthread_t	  threads[COLD_START_THREADS];
+		ColdStartArg  args[COLD_START_THREADS];
+		_Atomic(bool) start = false;
+
+		vs_simd_reset_cache();
+		vs_distance_force_reinit();
+
+		int started = 0;
+		int ret		= 0;
+
+		for (int i = 0; i < COLD_START_THREADS; i++)
+		{
+			args[i] = (ColdStartArg){.start = &start};
+			ret		= pthread_create(
+					&threads[i], NULL, cold_start_worker, &args[i]);
+			if (ret != 0)
+				break;
+			started++;
+		}
+
+		/* Release and join the threads that did start before failing, as
+		 * they wait on start, which lives in this frame. */
+		atomic_store(&start, true);
+
+		for (int i = 0; i < started; i++)
+			pthread_join(threads[i], NULL);
+
+		ASSERT_EQ(0, ret, "thread should start");
+
+		for (int i = 0; i < COLD_START_THREADS; i++)
+		{
+			ASSERT_FLOAT_EQ(27.0f, args[i].l2, 1e-5f, "L2 on cold start");
+			/* IP distance is the negated dot product */
+			ASSERT_FLOAT_EQ(-32.0f, args[i].ip, 1e-5f, "IP on cold start");
+			ASSERT_EQ(0, args[i].batch_ret, "batch L2 on cold start");
+			ASSERT_FLOAT_EQ(
+					27.0f, args[i].batch_l2, 1e-5f, "batch L2 on cold start");
+		}
+	}
 }
 
 #if defined(__x86_64__) || defined(_M_X64)

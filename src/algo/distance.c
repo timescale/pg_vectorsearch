@@ -304,24 +304,30 @@ vs_distance_batch_cosine_compiler(
  * Global function pointers are initialized once at startup based on detected
  * CPU capabilities. After initialization, dispatch has zero overhead (direct
  * function pointer call).
+ *
+ * The pointers are atomic because two threads racing the first call can
+ * both pass the g_initialized check and both store here. The stores pick
+ * the same implementation, but concurrent non-atomic stores to one object
+ * are a data race whatever they write. Only standalone runs threads; a
+ * PostgreSQL backend is a process with its own copy.
  */
 
 /* Single-pair function pointers */
 typedef Distance (*DistanceFn)(Vec32Ref, Vec32Ref);
-static DistanceFn g_distance_l2_fn	   = NULL;
-static DistanceFn g_distance_ip_fn	   = NULL;
-static DistanceFn g_distance_cosine_fn = NULL;
+static _Atomic(DistanceFn) g_distance_l2_fn		= (DistanceFn)0;
+static _Atomic(DistanceFn) g_distance_ip_fn		= (DistanceFn)0;
+static _Atomic(DistanceFn) g_distance_cosine_fn = (DistanceFn)0;
 
 /* Batch function pointers */
 typedef int (*BatchDistanceFn)(
 		Vec32Ref, const float *, uint32_t, Dimension, Distance *);
-static BatchDistanceFn g_batch_l2_fn	 = NULL;
-static BatchDistanceFn g_batch_ip_fn	 = NULL;
-static BatchDistanceFn g_batch_cosine_fn = NULL;
+static _Atomic(BatchDistanceFn) g_batch_l2_fn	  = (BatchDistanceFn)0;
+static _Atomic(BatchDistanceFn) g_batch_ip_fn	  = (BatchDistanceFn)0;
+static _Atomic(BatchDistanceFn) g_batch_cosine_fn = (BatchDistanceFn)0;
 
 /* Implementation name and initialization flag */
-static const char	*g_impl_name   = NULL;
-static _Atomic(bool) g_initialized = false;
+static _Atomic(const char *) g_impl_name   = NULL;
+static _Atomic(bool)		 g_initialized = false;
 
 void
 vs_distance_force_reinit(void)
@@ -339,7 +345,6 @@ vs_distance_force_reinit(void)
 int
 vs_distance_init(void)
 {
-	/* Double-checked locking pattern for thread-safe lazy init */
 	if (g_initialized)
 		return 0;
 
@@ -440,110 +445,18 @@ vs_distance_init(void)
 /*
  * Public API - Single-Pair Distance Functions
  *
- * Use IFUNC (indirect function) for zero-overhead dispatch when available.
- * Falls back to manual dispatch for testing or non-GNU toolchains.
- *
- * IFUNC is only used in simd=full mode where we need runtime dispatch.
- * In simd=compiler mode, target_clones handles ISA selection directly.
+ * Dispatch through the pointers vs_distance_init() sets. The PostgreSQL
+ * module and the standalone library initialize them up front; the check
+ * here covers callers that reach a distance function first.
  */
-
-/*
- * Use IFUNC only when:
- * - simd=full mode (VS_SIMD_FULL)
- * - not explicitly disabled (VS_DISABLE_IFUNC)
- * - not a sanitizer build (VS_SANITIZER) - resolver runs before sanitizer
- * init
- * - not a coverage build (VS_COVERAGE) - resolver code skews coverage stats
- * - supported platform (x86-64 or AArch64 with GCC)
- */
-#if defined(VS_SIMD_FULL) && defined(__GNUC__) &&               \
-		!defined(VS_DISABLE_IFUNC) && !defined(VS_SANITIZER) && \
-		!defined(VS_COVERAGE) &&                                \
-		(defined(__x86_64__) || defined(__aarch64__))
-#define USE_IFUNC 1
-#else
-#define USE_IFUNC 0
-#endif
-
-#if USE_IFUNC
-
-/* The ifunc attributes below refer to these resolvers by name. */
-
-static __attribute__((used))
-Distance (*resolve_distance_l2(void))(Vec32Ref, Vec32Ref)
-{
-	SimdCapability caps = vs_detect_simd();
-
-#if defined(__x86_64__) || defined(_M_X64)
-	if ((caps & VS_SIMD_AVX512_DQ) == VS_SIMD_AVX512_DQ)
-		return vs_distance_l2_avx512;
-	else if (caps & SIMD_AVX2)
-		return vs_distance_l2_avx2;
-#elif defined(__aarch64__) || defined(_M_ARM64)
-	if (caps & SIMD_NEON)
-		return vs_distance_l2_neon;
-#endif
-
-	return vs_distance_l2_compiler;
-}
-
-static __attribute__((used))
-Distance (*resolve_distance_ip(void))(Vec32Ref, Vec32Ref)
-{
-	SimdCapability caps = vs_detect_simd();
-
-#if defined(__x86_64__) || defined(_M_X64)
-	if ((caps & VS_SIMD_AVX512_DQ) == VS_SIMD_AVX512_DQ)
-		return vs_distance_ip_avx512;
-	else if (caps & SIMD_AVX2)
-		return vs_distance_ip_avx2;
-#elif defined(__aarch64__) || defined(_M_ARM64)
-	if (caps & SIMD_NEON)
-		return vs_distance_ip_neon;
-#endif
-
-	return vs_distance_ip_compiler;
-}
-
-static __attribute__((used))
-Distance (*resolve_distance_cosine(void))(Vec32Ref, Vec32Ref)
-{
-	SimdCapability caps = vs_detect_simd();
-
-#if defined(__x86_64__) || defined(_M_X64)
-	if ((caps & VS_SIMD_AVX512_DQ) == VS_SIMD_AVX512_DQ)
-		return vs_distance_cosine_avx512;
-	else if (caps & SIMD_AVX2)
-		return vs_distance_cosine_avx2;
-#elif defined(__aarch64__) || defined(_M_ARM64)
-	if (caps & SIMD_NEON)
-		return vs_distance_cosine_neon;
-#endif
-
-	return vs_distance_cosine_compiler;
-}
-
-/* Public API with IFUNC attribute */
-
-Distance vs_distance_l2(Vec32Ref a, Vec32Ref b)
-		__attribute__((ifunc("resolve_distance_l2")));
-
-Distance vs_distance_ip(Vec32Ref a, Vec32Ref b)
-		__attribute__((ifunc("resolve_distance_ip")));
-
-Distance vs_distance_cosine(Vec32Ref a, Vec32Ref b)
-		__attribute__((ifunc("resolve_distance_cosine")));
-
-#else
-
-/* Fallback: manual dispatch (for testing or non-GNU toolchains) */
 
 Distance
 vs_distance_l2(Vec32Ref a, Vec32Ref b)
 {
 	if (vs_unlikely(!g_initialized))
 		vs_distance_init();
-	return g_distance_l2_fn(a, b);
+	DistanceFn distance_fn = g_distance_l2_fn;
+	return distance_fn(a, b);
 }
 
 Distance
@@ -551,7 +464,8 @@ vs_distance_ip(Vec32Ref a, Vec32Ref b)
 {
 	if (vs_unlikely(!g_initialized))
 		vs_distance_init();
-	return g_distance_ip_fn(a, b);
+	DistanceFn distance_fn = g_distance_ip_fn;
+	return distance_fn(a, b);
 }
 
 Distance
@@ -559,10 +473,9 @@ vs_distance_cosine(Vec32Ref a, Vec32Ref b)
 {
 	if (vs_unlikely(!g_initialized))
 		vs_distance_init();
-	return g_distance_cosine_fn(a, b);
+	DistanceFn distance_fn = g_distance_cosine_fn;
+	return distance_fn(a, b);
 }
-
-#endif /* USE_IFUNC */
 
 Distance
 vs_distance(Vec32Ref a, Vec32Ref b, DistanceMetric metric)
@@ -601,8 +514,9 @@ vs_distance_batch_l2(
 		return -1;
 
 	/* Use SIMD batch implementation if available */
-	if (g_batch_l2_fn != NULL)
-		return g_batch_l2_fn(query, vectors, count, dim, distances);
+	BatchDistanceFn batch_fn = g_batch_l2_fn;
+	if (batch_fn != NULL)
+		return batch_fn(query, vectors, count, dim, distances);
 
 	/* Fallback: loop over single-pair function */
 	for (uint32_t i = 0; i < count; i++)
@@ -630,8 +544,9 @@ vs_distance_batch_ip(
 				distances == NULL))
 		return -1;
 
-	if (g_batch_ip_fn != NULL)
-		return g_batch_ip_fn(query, vectors, count, dim, distances);
+	BatchDistanceFn batch_fn = g_batch_ip_fn;
+	if (batch_fn != NULL)
+		return batch_fn(query, vectors, count, dim, distances);
 
 	for (uint32_t i = 0; i < count; i++)
 	{
@@ -658,8 +573,9 @@ vs_distance_batch_cosine(
 				distances == NULL))
 		return -1;
 
-	if (g_batch_cosine_fn != NULL)
-		return g_batch_cosine_fn(query, vectors, count, dim, distances);
+	BatchDistanceFn batch_fn = g_batch_cosine_fn;
+	if (batch_fn != NULL)
+		return batch_fn(query, vectors, count, dim, distances);
 
 	for (uint32_t i = 0; i < count; i++)
 	{
