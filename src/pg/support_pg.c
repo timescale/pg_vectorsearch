@@ -44,7 +44,7 @@ static bool	  prism_recent_buffers			  = true;
 double		  prism_probe_expand			  = 2.0;
 static int	  prism_rerank_pool				  = 0;
 static bool	  prism_adaptive_probing		  = false;
-static double prism_adaptive_probing_patience = 2.0;
+static double prism_adaptive_probing_patience = 8.0;
 
 static void
 vs_recent_buffers_assign_hook(bool newval, void *extra)
@@ -413,7 +413,7 @@ _PG_init(void)
 			"Higher values scan further for a little more recall. Only "
 			"used with prism.adaptive_probing.",
 			&prism_adaptive_probing_patience,
-			2.0,
+			8.0,
 			0.0,
 			1000.0,
 			PGC_USERSET,
