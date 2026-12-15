@@ -1408,7 +1408,7 @@ TEST(adaptive_probing_patience_extends_the_scan)
 			scanned[p] += stats.clusters_scanned;
 		}
 	}
-	prism_query_set_adaptive_probing_patience(2.0);
+	prism_query_set_adaptive_probing_patience(8.0);
 	prism_query_set_adaptive_probing(false);
 
 	ASSERT_TRUE(scanned[0] < scanned[1], "patience 2 scans past patience 0");

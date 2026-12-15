@@ -913,7 +913,7 @@ SHOW prism.adaptive_probing;
 SHOW prism.adaptive_probing_patience;
  prism.adaptive_probing_patience 
 ---------------------------------
- 2
+ 8
 (1 row)
 
 SET prism.adaptive_probing_patience = -1;

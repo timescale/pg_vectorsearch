@@ -342,7 +342,7 @@ prism_query_routed_clusters(
 
 /* Adaptive probing (prism.adaptive_probing); see query_scan.h. */
 static bool	  g_adaptive_probing		  = false;
-static double g_adaptive_probing_patience = 2.0;
+static double g_adaptive_probing_patience = 8.0;
 
 /*
  * Fewest lists an adaptive scan lets pass without improving the top-k

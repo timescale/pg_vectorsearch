@@ -242,8 +242,9 @@ void prism_query_set_probe_expand(double expand);
  * A scan never stops before the top-k is full, and always lets a minimum
  * number of lists pass first (see PRISM_ADAPTIVE_MIN_LISTS).
  *
- * Off by default. Patience (prism.adaptive_probing_patience) defaults to 2;
- * higher values scan further for a little more recall.
+ * Off by default. Patience (prism.adaptive_probing_patience) defaults to 8;
+ * higher values scan further for a little more recall, lower ones stop
+ * sooner.
  */
 void prism_query_set_adaptive_probing(bool enabled);
 void prism_query_set_adaptive_probing_patience(double patience);

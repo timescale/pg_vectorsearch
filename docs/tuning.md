@@ -62,10 +62,13 @@ number it scans. Easy queries stop after a few; hard ones use the full
   a sixteenth of `nprobe` if that is more). Candidates are index
   entries: rows deleted but not yet vacuumed count among them and are
   dropped afterwards, as with a fixed `nprobe`.
-- `prism.adaptive_probing_patience` (default `2`) sets how long a scan
+- `prism.adaptive_probing_patience` (default `8`) sets how long a scan
   waits: it stops once more clusters have passed without improving the
   result than this multiple of the position of the last one that did.
   Raise it for a little more recall at the cost of scanning further.
+  Lower it to stop sooner: more queries then end before their last
+  neighbours are found, so recall drops and tail latency rises at a
+  given recall.
 - `EXPLAIN (ANALYZE, VERBOSE)` reports `Stopped Early` and the
   `Posting Lists Scanned` for a query.
 - The planner still costs the scan as if it read `nprobe` clusters.
