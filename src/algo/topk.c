@@ -597,11 +597,59 @@ dedup_sorted_prefix(
 	return w;
 }
 
+/* Ranges at least this long get their pivot from a sample. */
+#define QUICKSELECT_SAMPLE_MIN 512
+#define QUICKSELECT_NSAMPLES   63
+/* How many sample ranks past the boundary the pivot is taken from. */
+#define QUICKSELECT_SAMPLE_MARGIN 3
+
+/*
+ * A pivot for a long range, taken from a sorted sample of its distances
+ * at a rank a little past the selection boundary, on the side of the
+ * longer part. One pass then usually cuts the range down to not much
+ * more than the shorter part. A median pivot halves the range however
+ * near an end the boundary is, which is wasted work when only a small
+ * part of the range is wanted.
+ */
+static Distance
+sampled_pivot(
+		const VsTopKEntry *results, uint32_t lo, uint32_t hi, uint32_t want)
+{
+	Distance sample[QUICKSELECT_NSAMPLES];
+	uint32_t n	  = hi - lo;
+	uint32_t step = n / QUICKSELECT_NSAMPLES;
+
+	/* Evenly spaced entries, insertion sorted as they are read. */
+	for (uint32_t i = 0; i < QUICKSELECT_NSAMPLES; i++)
+	{
+		Distance d = results[lo + i * step + step / 2].distance;
+		uint32_t j = i;
+
+		for (; j > 0 && sample[j - 1] > d; j--)
+			sample[j] = sample[j - 1];
+		sample[j] = d;
+	}
+
+	uint32_t before = want - lo;
+	int32_t	 rank	= (int32_t)((uint64_t)before * QUICKSELECT_NSAMPLES / n);
+
+	if (before <= n / 2)
+		rank += QUICKSELECT_SAMPLE_MARGIN;
+	else
+		rank -= QUICKSELECT_SAMPLE_MARGIN;
+	if (rank < 0)
+		rank = 0;
+	if (rank > QUICKSELECT_NSAMPLES - 1)
+		rank = QUICKSELECT_NSAMPLES - 1;
+	return sample[rank];
+}
+
 /*
  * Partially order `results` so the `want` smallest-distance entries
  * occupy the front (in arbitrary order within each side). Iterative
- * Hoare quickselect with median-of-three pivots: expected O(n), no
- * recursion, no external randomness.
+ * Hoare quickselect, with the pivot from a sample for a long range and
+ * the median of three otherwise: expected O(n), no recursion, no
+ * external randomness.
  */
 static void
 quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
@@ -610,19 +658,26 @@ quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
 
 	while (hi - lo > 1 && want > lo && want < hi)
 	{
-		uint32_t mid = lo + (hi - lo) / 2;
-		Distance a	 = results[lo].distance;
-		Distance b	 = results[mid].distance;
-		Distance c	 = results[hi - 1].distance;
 		Distance pivot;
-		if ((a <= b && b <= c) || (c <= b && b <= a))
-			pivot = b;
-		else if ((b <= a && a <= c) || (c <= a && a <= b))
-			pivot = a;
-		else
-			pivot = c;
 
-		/* The median-of-three pivot exists in the range, so each scan
+		if (hi - lo >= QUICKSELECT_SAMPLE_MIN)
+			pivot = sampled_pivot(results, lo, hi, want);
+		else
+		{
+			uint32_t mid = lo + (hi - lo) / 2;
+			Distance a	 = results[lo].distance;
+			Distance b	 = results[mid].distance;
+			Distance c	 = results[hi - 1].distance;
+
+			if ((a <= b && b <= c) || (c <= b && b <= a))
+				pivot = b;
+			else if ((b <= a && a <= c) || (c <= a && a <= b))
+				pivot = a;
+			else
+				pivot = c;
+		}
+
+		/* The pivot is a distance from the range, so each scan
 		 * has a stopper; the explicit bounds checks make that local
 		 * rather than an invariant to trust (j is unsigned, so an
 		 * unchecked descent past lo would wrap). */
@@ -674,10 +729,7 @@ vs_topk_extract_sorted(VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
  * loose threshold admits most scanned entries, every SOAR replica
  * included -- so sorting all survivors is wasted work when only a
  * small prefix is kept. A quickselect partition narrows to the
- * smallest 3*cap entries first: every id occurs at most twice (primary
- * posting plus at most one SOAR replica), so the smallest 2*cap
- * entries already contain the best cap unique ids and 3*cap leaves
- * margin.
+ * smallest VS_TOPK_ENTRIES_PER_ID entries per id kept first.
  */
 void
 vs_topk_extract_sorted_capped(
@@ -694,9 +746,9 @@ vs_topk_extract_sorted_capped(
 	}
 
 	uint32_t sel = out;
-	if (cap > 0 && out > cap * 3)
+	if (cap > 0 && out / VS_TOPK_ENTRIES_PER_ID > cap)
 	{
-		sel = cap * 3;
+		sel = cap * VS_TOPK_ENTRIES_PER_ID;
 		quickselect_by_distance(results, out, sel);
 	}
 
@@ -704,6 +756,120 @@ vs_topk_extract_sorted_capped(
 		qsort(results, sel, sizeof(VsTopKEntry), cmp_by_distance);
 
 	*count_out = dedup_sorted_prefix(topk, results, sel, cap);
+}
+
+VsTopKEntry *
+vs_topk_survivors(VsTopK *topk, uint32_t *count_out)
+{
+	VsTopKEntry *rows	   = topk->candidates;
+	Distance	 threshold = vs_topk_threshold(topk);
+	uint32_t	 out	   = 0;
+
+	for (uint32_t i = 0; i < topk->cand_count; i++)
+	{
+		if (rows[i].distance - rows[i].error > threshold)
+			continue;
+		if (out != i)
+			rows[out] = rows[i];
+		out++;
+	}
+
+	topk->cand_count = out;
+	*count_out		 = out;
+	return rows;
+}
+
+/* Whether a comes before b by distance, and by id at equal distance. */
+static inline bool
+entry_before(const VsTopKEntry *a, const VsTopKEntry *b)
+{
+	if (a->distance != b->distance)
+		return a->distance < b->distance;
+	return a->id < b->id;
+}
+
+static int
+cmp_by_distance_then_id(const void *a, const void *b)
+{
+	const VsTopKEntry *ea = (const VsTopKEntry *)a;
+	const VsTopKEntry *eb = (const VsTopKEntry *)b;
+
+	return (int)entry_before(eb, ea) - (int)entry_before(ea, eb);
+}
+
+void
+vs_topk_entries_select_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want < n)
+		quickselect_by_distance(entries, n, want);
+}
+
+uint32_t
+vs_topk_entries_sort_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want < n)
+		quickselect_by_distance(entries, n, want);
+	else
+		want = n;
+
+	if (want > 1)
+		qsort(entries, want, sizeof(VsTopKEntry), cmp_by_distance_then_id);
+	return want;
+}
+
+void
+vs_topk_entries_heap_push(VsTopKEntry *heap, uint32_t n, VsTopKEntry entry)
+{
+	uint32_t i = n;
+
+	while (i > 0)
+	{
+		uint32_t parent = (i - 1) / 2;
+
+		if (!entry_before(&entry, &heap[parent]))
+			break;
+		heap[i] = heap[parent];
+		i		= parent;
+	}
+	heap[i] = entry;
+}
+
+/* Settle `entry` into the heap of n entries from position i downward. */
+static void
+heap_sift_down(VsTopKEntry *heap, uint32_t n, uint32_t i, VsTopKEntry entry)
+{
+	for (;;)
+	{
+		uint32_t child = 2 * i + 1;
+
+		if (child >= n)
+			break;
+		if (child + 1 < n && entry_before(&heap[child + 1], &heap[child]))
+			child++;
+		if (!entry_before(&heap[child], &entry))
+			break;
+		heap[i] = heap[child];
+		i		= child;
+	}
+	heap[i] = entry;
+}
+
+void
+vs_topk_entries_heapify(VsTopKEntry *entries, uint32_t n)
+{
+	for (uint32_t i = n / 2; i-- > 0;)
+		heap_sift_down(entries, n, i, entries[i]);
+}
+
+VsTopKEntry
+vs_topk_entries_heap_pop(VsTopKEntry *heap, uint32_t n)
+{
+	VsTopKEntry nearest = heap[0];
+
+	n--;
+	if (n > 0)
+		heap_sift_down(heap, n, 0, heap[n]);
+	return nearest;
 }
 
 uint32_t

@@ -623,8 +623,8 @@ search_page_cost(const CostInputs *in, PlannerInfo *root, IndexOptInfo *info)
  * The pool has three modes. Reranking off costs nothing. A capped pool
  * uses the estimator's own number. An uncapped pool reranks every survivor
  * of the error-bound gate, and prism_query_rerank_pool_estimate reports that
- * as 0 -- the value the extract step reads as "keep them all", so it must
- * not be taken at face value: here 0 is the widest pool there is. It is
+ * as 0, so it must not be taken at face value: here 0 is the widest pool
+ * there is. It is
  * charged at every entry the scan scores, an over-estimate, for a setting
  * asking for the slowest and most accurate scan.
  *

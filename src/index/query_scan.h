@@ -25,6 +25,7 @@
 #define PRISM_QUERY_SCAN_H
 
 #include "algo/topk.h"
+#include "index/candidate_store.h"
 #include "index/centroid_search.h"
 #include "index/index_base.h"
 #include "index/posting_scan.h"
@@ -45,8 +46,8 @@ typedef struct PrismQueryStats
 	bool stopped_early;
 	/* Per-phase wall time in nanoseconds (0 when not measured). */
 	uint64_t centroid_ns; /* query rotation + centroid beam search */
-	uint64_t posting_ns;  /* cluster scan + candidate extraction */
-	uint64_t rerank_ns;	  /* exact-distance rerank (heap fetches) */
+	uint64_t posting_ns;  /* cluster scan */
+	uint64_t rerank_ns;	  /* first rerank: selection and heap fetches */
 	uint64_t rotation_ns; /* query rotation P^T*query (part of centroid_ns) */
 	/* Routing-quality diagnostic: deepest probe rank (0-based) among the
 	 * final top-k results, i.e. how many probed clusters were needed. */
@@ -54,21 +55,27 @@ typedef struct PrismQueryStats
 } PrismQueryStats;
 
 /*
- * Candidate slots the extraction buffer holds per row of the top-k.
+ * Scored rows a scan is expected to hold for each row of its top-k.
  *
- * The error-bound gate admits more candidates than the top-k returns, so
- * the extraction buffer and its two ordering arrays are sized to a
- * multiple of max_k. extract_candidates grows them further if a query
- * turns out to admit more.
- *
- * The scan's work_mem budget prices a row from this (see
- * PRISM_TOP_K_BYTES_PER_ROW in src/pg/scan.c), so the two must agree.
+ * The error bounds let through more rows than the top-k returns, and the
+ * scan holds all of them until it has reranked them. This is an estimate
+ * for pricing, and a query can hold more. The scan's work_mem budget
+ * prices a row of top-k from it (see PRISM_TOP_K_BYTES_PER_ROW in
+ * src/pg/scan.c).
  */
 #define PRISM_QUERY_CAND_PER_K 16
 
 /* ----------------------------------------------------------------
  * Query state — pre-allocated, reused across queries
  * ---------------------------------------------------------------- */
+
+/* One row of a query's result. */
+typedef struct PrismQueryRow
+{
+	/* Heap TID. Standalone packs the vector id into it. */
+	ItemPointerData tid;
+	Distance		distance;
+} PrismQueryRow;
 
 typedef struct PrismQueryState
 {
@@ -110,9 +117,9 @@ typedef struct PrismQueryState
 	PrismCentroidScratch *centroid_scratch;
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
-	VsTopKEntry			 *candidates;
-	uint32_t			  cand_cap;
-	uint32_t			  ncandidates;
+
+	/* Scored rows the query has not reranked */
+	PrismCandidateStore *store;
 
 	/* Probe-order scratch: exact centroid distance + index per routed
 	 * cluster, used to re-rank the expanded probe set (prism.probe_expand).
@@ -135,20 +142,46 @@ typedef struct PrismQueryState
 	uint32_t	 probe_refs_cap; /* clusters the two buffers hold */
 	uint32_t	 probe_refs_max; /* most they may hold, a byte budget */
 
-	/* Result ordering (indices into candidates + final distances) */
-	uint32_t *result_order;
-	Distance *result_dists;
-	uint32_t  nresults;
-	/* The result prism_query_next returns next */
-	uint32_t next_result;
-} PrismQueryState;
+	/*
+	 * Reranked rows the query has not returned. A rerank adds to them and
+	 * a batch takes the nearest. They are in no order while the query is
+	 * on its first batch, which most queries never leave, and a min-heap
+	 * on exact distance once it carries on.
+	 */
+	VsTopKEntry *reranked;
+	uint32_t	 nreranked;
+	uint32_t	 reranked_cap;
+	bool		 reranked_is_heap;
 
-/* One row of a query's result. */
-typedef struct PrismQueryRow
-{
-	uint64_t id; /* encoded TID or vector id */
-	Distance distance;
-} PrismQueryRow;
+	/*
+	 * The batch, which is the rows the query returns next, nearest first.
+	 * A batch is k rows, or fewer when the query is about to end, or more
+	 * when keep_ties extends it through a tied run.
+	 */
+	VsTopKEntry *batch;
+	uint32_t	 batch_len;
+	uint32_t	 batch_cap;
+	uint32_t	 batch_next; /* the row prism_query_next returns next */
+	/* Rows in the first batch */
+	uint32_t nresults;
+
+	/* Rerank candidates the first batch may draw from. 0 is no limit. */
+	uint32_t pool;
+	/* Fewest rows a later rerank takes from the store at once. 0 when
+	 * the pool was set by the user, which bounds every rerank. */
+	uint32_t refill_rows;
+
+	/* Rows given to the rerank so far, and the time spent on them */
+	uint64_t rows_reranked;
+	uint64_t rerank_ns;
+
+	/* What a later rerank needs to know of the query in progress */
+	const float *query; /* the state's own copy */
+	uint32_t	 k;
+	uint32_t	 nprobe;
+	bool		 rerank;
+	bool		 keep_ties;
+} PrismQueryState;
 
 /* ----------------------------------------------------------------
  * API
@@ -175,8 +208,9 @@ void prism_query_state_cleanup(PrismQueryState *qs);
  * keep_ties returns the whole run of rows sharing the k-th exact
  * distance rather than cutting it at k, for a caller that breaks ties
  * on something the index cannot see (ORDER BY distance, id). It needs
- * exact distances, so it does nothing without rerank. The extra rows
- * are bounded by the rerank pool.
+ * exact distances, so it does nothing without rerank.
+ *
+ * The state keeps its own copy of the query.
  */
 void prism_query_begin(
 		PrismQueryState *qs,
@@ -189,9 +223,18 @@ void prism_query_begin(
 		PrismQueryStats *stats);
 
 /*
- * Fetch the next row of the query, nearest first. Returns false when
- * there are no more: after k rows, or more where keep_ties extended the
- * result through a tied run.
+ * Fetch the next row of the query. Returns false when there are no more.
+ *
+ * Rows come in batches of k. The first batch is the query's top-k,
+ * nearest first. When it is used up the query carries on with the rows it
+ * scored but has not returned, and makes a new batch from the nearest of
+ * them each time, until those rows run out.
+ *
+ * The order is relaxed past the first batch, and that is intended. Each
+ * batch is sorted, but a row in a later batch can be nearer than a row
+ * returned before it, because the rows it is chosen from were ranked by
+ * approximate distance. A caller that needs one exact order over all the
+ * rows has to sort them itself.
  */
 bool prism_query_next(PrismQueryState *qs, PrismQueryRow *row);
 
@@ -199,9 +242,9 @@ bool prism_query_next(PrismQueryState *qs, PrismQueryRow *row);
 void prism_query_end(PrismQueryState *qs);
 
 /*
- * Run a whole query at once, for a caller that wants the result as an
- * array. Returns the number of rows, which are
- * qs->candidates[qs->result_order[i]] at distance qs->result_dists[i].
+ * Run a query and return its first k rows as an array, for a caller that
+ * wants no more than those. Returns the number of rows, which are
+ * qs->batch[i], each with its id and distance.
  */
 uint32_t prism_query_execute(
 		PrismQueryState *qs,

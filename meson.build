@@ -426,6 +426,7 @@ vs_core_sources = files(
   'src/index/posting_insert.c',
   'src/index/posting_split.c',
   'src/index/posting_convert.c',
+  'src/index/candidate_store.c',
   'src/index/query_scan.c',
   'src/standalone/vec32_source.c',
   'src/standalone/index.c',
@@ -735,6 +736,7 @@ if build_pg_extension
     'src/index/posting_insert.c',
     'src/index/posting_split.c',
     'src/index/posting_convert.c',
+    'src/index/candidate_store.c',
     'src/index/query_scan.c',
   )
 

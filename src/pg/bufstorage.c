@@ -411,7 +411,7 @@ cmp_tid_order(const void *a, const void *b, void *arg)
 }
 
 /*
- * pg_rerank - Rerank candidates with exact L2 distances.
+ * pg_rerank - Score candidates with exact distances.
  *
  * Fetches full-precision vectors from the heap table and computes
  * exact L2 distance for candidates with nonzero error. Candidates
@@ -422,7 +422,7 @@ cmp_tid_order(const void *a, const void *b, void *arg)
  * Rows are fetched under the scan's snapshot, following HOT chains the way
  * the executor's own heap fetch does. A candidate whose row is not visible is
  * left out: the executor would discard it anyway, so keeping it would only
- * take a top-k slot from a visible row. Its vector is never read either,
+ * take the place of a visible row. Its vector is never read either,
  * which matters because an aborted insert or a vacuumed delete may already
  * have made its TOAST chunks unreadable.
  */
@@ -433,12 +433,10 @@ pg_rerank(
 		Dimension		   dim,
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsTopKEntry		  *out)
 {
-	VsPgStorage *s = PG_STORAGE(self);
+	VsPgStorage *s	  = PG_STORAGE(self);
+	uint32_t	 nout = 0;
 
 	if (s->rel == NULL || count == 0)
 		return 0;
@@ -458,10 +456,6 @@ pg_rerank(
 		order[i] = i;
 	qsort_arg(
 			order, count, sizeof(uint32_t), cmp_tid_order, (void *)candidates);
-
-	VsTopK topk;
-	vs_topk_init(&topk, keep);
-	topk.keep_ties = keep_ties;
 
 	Assert(s->snapshot != NULL);
 	TupleTableSlot *slot = table_slot_create(s->rel, NULL);
@@ -509,30 +503,15 @@ pg_rerank(
 			ExecClearTuple(slot);
 		}
 
-		vs_topk_insert_unique(&topk, d, 0.0f, (uint64_t)idx);
+		out[nout++] = vs_rerank_scored(&candidates[idx], d);
 	}
 
 	table_index_fetch_end(fetch);
 	ExecDropSingleTupleTableSlot(slot);
 
-	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
-	uint32_t	 nresults;
-	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
-
-	if (keep_ties)
-		nresults = vs_topk_ties_at(entries, nresults, keep);
-
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		out_indices[i]	 = (uint32_t)entries[i].id;
-		out_distances[i] = entries[i].distance;
-	}
-
-	pfree(entries);
-	vs_topk_cleanup(&topk);
 	pfree(order);
 
-	return nresults;
+	return nout;
 }
 
 /* ----------------------------------------------------------------
@@ -548,7 +527,8 @@ typedef struct RerankStreamState
 {
 	const VsTopKEntry *candidates;
 	const uint32_t	  *order;
-	VsTopK			  *topk;
+	VsTopKEntry		  *out; /* scored rows, and how many so far */
+	uint32_t		  *nout;
 	VsPgStorage		  *storage;
 	uint32_t		   count;
 	uint32_t		   pos;
@@ -564,14 +544,11 @@ rerank_stream_cb(
 	{
 		uint32_t idx = st->order[st->pos++];
 
-		/* Already exact — insert directly, no heap fetch */
+		/* Already exact, so no heap fetch */
 		if (st->candidates[idx].error == 0.0f)
 		{
-			vs_topk_insert_unique(
-					st->topk,
-					st->candidates[idx].distance,
-					0.0f,
-					(uint64_t)idx);
+			st->out[(*st->nout)++] = vs_rerank_scored(
+					&st->candidates[idx], st->candidates[idx].distance);
 			continue;
 		}
 
@@ -590,12 +567,10 @@ pg_rerank_readstream(
 		Dimension		   dim,
 		const VsTopKEntry *candidates,
 		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsTopKEntry		  *out)
 {
-	VsPgStorage *s = PG_STORAGE(self);
+	VsPgStorage *s	  = PG_STORAGE(self);
+	uint32_t	 nout = 0;
 
 	if (s->rel == NULL || count == 0)
 		return 0;
@@ -611,14 +586,11 @@ pg_rerank_readstream(
 	qsort_arg(
 			order, count, sizeof(uint32_t), cmp_tid_order, (void *)candidates);
 
-	VsTopK topk;
-	vs_topk_init(&topk, keep);
-	topk.keep_ties = keep_ties;
-
 	RerankStreamState state = {
 			.candidates = candidates,
 			.order		= order,
-			.topk		= &topk,
+			.out		= out,
+			.nout		= &nout,
 			.storage	= s,
 			.count		= count,
 			.pos		= 0,
@@ -674,31 +646,16 @@ pg_rerank_readstream(
 		}
 		ExecClearTuple(slot);
 
-		vs_topk_insert_unique(&topk, d, 0.0f, (uint64_t)idx);
+		out[nout++] = vs_rerank_scored(&candidates[idx], d);
 		ReleaseBuffer(buf);
 	}
 
 	read_stream_end(stream);
 	ExecDropSingleTupleTableSlot(slot);
 
-	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
-	uint32_t	 nresults;
-	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
-
-	if (keep_ties)
-		nresults = vs_topk_ties_at(entries, nresults, keep);
-
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		out_indices[i]	 = (uint32_t)entries[i].id;
-		out_distances[i] = entries[i].distance;
-	}
-
-	pfree(entries);
-	vs_topk_cleanup(&topk);
 	pfree(order);
 
-	return nresults;
+	return nout;
 }
 
 /* ----------------------------------------------------------------

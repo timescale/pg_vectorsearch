@@ -78,7 +78,7 @@ number it scans. Easy queries stop after a few; hard ones use the full
 **Affects: how many rows an index scan is sized to return; normally
 derived from the query, set it only to cap it.**
 
-An index scan computes its whole top-k on the first fetch, so it has to
+An index scan computes its top-k on the first fetch, so it has to
 know k up front in order to use RaBitQ bounds to prune the candidate set
 that would otherwise require expensive reranking on the full vectors.
 The scan takes it from the query: a `LIMIT` (plus any `OFFSET`) directly
@@ -91,20 +91,51 @@ When the scan also filters via a `WHERE` clause, the executor applies
 the filtering after the index has emitted its top-k, so only a fraction
 of the emitted rows survive. The top-k is therefore inflated based on the
 `WHERE` clause's selectivity in order to produce enough tuples to achieve
-the required k after filtering. A filter anti-correlated with vector
-proximity, whose survivors are not spread through the top-k the way the
-estimate assumes, can still come up short; a partial index on the filter
-avoids the estimate entirely.
+the required k after filtering. When the filter removes more rows than
+the estimate allowed for, the scan carries on past its top-k (see
+[Rows past the top-k](#rows-past-the-top-k)). A filter anti-correlated
+with vector proximity can still come up short once those rows run out; a
+partial index on the filter avoids the estimate entirely.
 
 The top-k heap is bounded by `work_mem`. A query asking for more -- a
-large `LIMIT`, or a selective filter inflating the sizing -- returns as
-many rows as that budget affords, and **raising `work_mem` is how to ask
-for more**.
+large `LIMIT`, or a selective filter inflating the sizing -- gets a
+top-k of as many rows as that budget affords, and **raising `work_mem`
+is how to ask for more**.
 
 If none of the above mechanisms for managing the size of the top-k heap
 are sufficient, the `prism.query_limit` GUC is a manual lever to cap the
-number of tuples returned when the query lacks a `LIMIT` or it is set
-very high.
+top-k when the query lacks a `LIMIT` or it is set very high. It caps the
+top-k and not the number of rows returned, so a query without a `LIMIT`
+can return more than the cap.
+
+#### Rows past the top-k
+
+A scan scores many more rows than its top-k. When the executor asks for
+more rows than the top-k holds, because a filter removed some of them or
+the query has no `LIMIT`, the scan carries on with those scored rows. It
+reranks the nearest of them in batches and returns each batch nearest
+first. The scan ends when the rows it scored run out. It does not read
+further posting lists, so how far it can carry on depends on `nprobe`
+and on how many rows the error bounds let through.
+
+Every batch is ordered by exact distance, and the top-k is the first
+batch. A query whose `LIMIT` the first batch satisfies therefore returns
+its rows in exact order. The order across batches is not guaranteed. A
+row in a later batch can be nearer than a row returned in an earlier
+one, because the rows of a batch are chosen by approximate distance.
+PostgreSQL treats the scan's output as ordered either way, so a query
+that needs one exact order over several batches has to sort again. The
+outer query sorts by `distance + 0` because the planner would drop a
+second sort by `distance` itself, which it believes is already done:
+
+```sql
+WITH nearest AS MATERIALIZED (
+    SELECT id, embedding <-> $1 AS distance
+    FROM items WHERE category = 5
+    ORDER BY distance LIMIT 100
+)
+SELECT * FROM nearest ORDER BY distance + 0;
+```
 
 - **Default:** `0` = size from the query's `LIMIT`, never below 10; with
   no usable `LIMIT` the query has asked for every row in order, so the

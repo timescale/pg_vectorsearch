@@ -41,6 +41,7 @@ unit_test_sources = files(
   'test_vec16.c',
   'test_hkmeans.c',
   'test_idset.c',
+  'test_candidate_store.c',
   'test_kmeans.c',
   'test_bench.c',
   'test_bench_compare.c',
