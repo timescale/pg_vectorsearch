@@ -1021,6 +1021,166 @@ TEST(spilled_probe_buffer_grows_geometrically)
 	prism_index_destroy(idx);
 }
 
+/* Pulling a query row by row gives the rows of the query run at once. */
+TEST(query_rows_pulled_match_execute)
+{
+	uint32_t dim = 32, nvecs = 600, k = 10, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	for (uint32_t vid = 0; vid < nvecs; vid += 97)
+	{
+		const float *query = vecs + (size_t)vid * dim;
+		uint64_t	 expected_ids[10];
+		Distance	 expected_dists[10];
+
+		/* The result arrays are read here without the iterator. */
+		uint32_t nexpected = prism_query_execute(
+				&qs,
+				query,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				NULL);
+		ASSERT_EQ(k, nexpected, "k rows come back");
+		for (uint32_t i = 0; i < k; i++)
+		{
+			expected_ids[i]	  = qs.candidates[qs.result_order[i]].id;
+			expected_dists[i] = qs.result_dists[i];
+		}
+
+		prism_query_begin(
+				&qs,
+				query,
+				k,
+				nlist,
+				VS_DISTANCE_MODE_ASYMMETRIC,
+				true,
+				false,
+				NULL);
+
+		PrismQueryRow row;
+		uint32_t	  npulled = 0;
+
+		while (prism_query_next(&qs, &row))
+		{
+			ASSERT_TRUE(npulled < k, "no more than k rows come");
+			ASSERT_TRUE(
+					expected_ids[npulled] == row.id,
+					"the same row in the same place");
+			ASSERT_TRUE(
+					expected_dists[npulled] == row.distance,
+					"at the same distance");
+			npulled++;
+		}
+		ASSERT_EQ(k, npulled, "k rows are pulled");
+		ASSERT_FALSE(prism_query_next(&qs, &row), "the query stays finished");
+
+		prism_query_end(&qs);
+		ASSERT_FALSE(prism_query_next(&qs, &row), "no rows after the end");
+	}
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* Ending a query early leaves nothing behind for the next one. */
+TEST(query_ended_early_then_reused)
+{
+	uint32_t dim = 32, nvecs = 600, k = 10, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryCtx *qctx	  = prism_query_ctx_create(idx, k, nlist);
+	const float	  *first  = vecs;
+	const float	  *second = vecs + (size_t)300 * dim;
+	uint32_t	   id;
+
+	prism_query_ctx_begin(
+			qctx, first, k, nlist, VS_DISTANCE_MODE_ASYMMETRIC, true);
+	ASSERT_TRUE(prism_query_ctx_next(qctx, &id), "a first row comes");
+	prism_query_ctx_end(qctx);
+	ASSERT_FALSE(
+			prism_query_ctx_next(qctx, &id),
+			"the rows not yet pulled are gone");
+
+	uint32_t expected[10];
+	prism_query_exec(
+			qctx,
+			second,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			expected);
+
+	prism_query_ctx_begin(
+			qctx, second, k, nlist, VS_DISTANCE_MODE_ASYMMETRIC, true);
+	for (uint32_t i = 0; i < k; i++)
+	{
+		ASSERT_TRUE(prism_query_ctx_next(qctx, &id), "a row comes");
+		ASSERT_EQ(expected[i], id, "it belongs to the second query");
+	}
+	prism_query_ctx_end(qctx);
+
+	prism_query_ctx_destroy(qctx);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
+/* An index that is not paged cannot be pulled from row by row. */
+TEST(query_begin_refuses_flat_index)
+{
+	uint32_t dim = 32, nvecs = 600, k = 5, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_FLAT,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryCtx *qctx = prism_query_ctx_create(idx, k, nlist);
+
+	ASSERT_FALSE(prism_query_ctx_pullable(qctx), "it says so up front");
+	ASSERT_FALSE(
+			prism_query_ctx_begin(
+					qctx, vecs, k, nlist, VS_DISTANCE_MODE_ASYMMETRIC, true),
+			"begin says no");
+
+	prism_query_ctx_destroy(qctx);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 /*
  * A cosine query finds the same rows at any magnitude, also in an index
  * that is not paged.
