@@ -799,8 +799,9 @@ prism_query_rerank_pool_estimate(uint32_t k, uint32_t nprobe)
 	return pool < k ? k : pool;
 }
 
-uint32_t
-prism_query_execute(
+/* Route, scan the posting lists and rerank, leaving the result in qs. */
+static void
+run_query(
 		PrismQueryState *qs,
 		const float		*query,
 		uint32_t		 k,
@@ -979,7 +980,55 @@ prism_query_execute(
 		stats->rerank_ns		   = t3 - t2;
 		stats->rotation_ns		   = beam_stats.rotation_ns;
 	}
+}
 
+void
+prism_query_begin(
+		PrismQueryState *qs,
+		const float		*query,
+		uint32_t		 k,
+		uint32_t		 nprobe,
+		VsDistanceMode	 mode,
+		bool			 rerank,
+		bool			 keep_ties,
+		PrismQueryStats *stats)
+{
+	run_query(qs, query, k, nprobe, mode, rerank, keep_ties, stats);
+	qs->next_result = 0;
+}
+
+bool
+prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
+{
+	if (qs->next_result >= qs->nresults)
+		return false;
+
+	uint32_t i = qs->next_result++;
+
+	row->id		  = qs->candidates[qs->result_order[i]].id;
+	row->distance = qs->result_dists[i];
+	return true;
+}
+
+void
+prism_query_end(PrismQueryState *qs)
+{
+	qs->nresults	= 0;
+	qs->next_result = 0;
+}
+
+uint32_t
+prism_query_execute(
+		PrismQueryState *qs,
+		const float		*query,
+		uint32_t		 k,
+		uint32_t		 nprobe,
+		VsDistanceMode	 mode,
+		bool			 rerank,
+		bool			 keep_ties,
+		PrismQueryStats *stats)
+{
+	prism_query_begin(qs, query, k, nprobe, mode, rerank, keep_ties, stats);
 	return qs->nresults;
 }
 

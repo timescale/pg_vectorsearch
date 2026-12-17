@@ -200,6 +200,56 @@ prism_query_ctx_destroy(PrismQueryCtx *ctx)
  * Paged query (via shared PrismQueryState)
  * ---------------------------------------------------------------- */
 
+bool
+prism_query_ctx_pullable(const PrismQueryCtx *ctx)
+{
+	return ctx != NULL && ctx->has_query_state;
+}
+
+bool
+prism_query_ctx_begin(
+		PrismQueryCtx *ctx,
+		const float	  *query,
+		uint32_t	   k,
+		uint32_t	   nprobe,
+		VsDistanceMode mode,
+		bool		   rerank)
+{
+	if (!prism_query_ctx_pullable(ctx) || query == NULL || k == 0)
+		return false;
+
+	ctx->search.pscan.page_base = ctx->idx->base.page_base;
+
+	/* What a query allocates for itself is released by the next one. */
+	vs_memctx_reset(ctx->arena);
+	VsMemCtx old = vs_memctx_switch(ctx->arena);
+	/* No ties, so that a caller gets at most the k rows it asked for. */
+	PrismQueryStats stats = {0};
+	prism_query_begin(
+			&ctx->search, query, k, nprobe, mode, rerank, false, &stats);
+	vs_memctx_switch(old);
+	ctx->last_routing_ns = stats.centroid_ns;
+	return true;
+}
+
+bool
+prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id)
+{
+	PrismQueryRow row;
+
+	if (!prism_query_next(&ctx->search, &row))
+		return false;
+
+	*result_id = prism_posting_decode_vector_id(row.id);
+	return true;
+}
+
+void
+prism_query_ctx_end(PrismQueryCtx *ctx)
+{
+	prism_query_end(&ctx->search);
+}
+
 static uint32_t
 exec_paged(
 		PrismQueryCtx *ctx,
@@ -210,29 +260,13 @@ exec_paged(
 		bool		   rerank,
 		uint32_t	  *result_ids)
 {
-	/* What a query allocates for itself is released by the next one. */
-	vs_memctx_reset(ctx->arena);
-	VsMemCtx old = vs_memctx_switch(ctx->arena);
-	/*
-	 * No ties: result_ids belongs to the caller and carries no length,
-	 * so the k rows it asked for are the most that may be written. A
-	 * caller wanting a tied run would have to pass its capacity.
-	 */
-	PrismQueryStats stats = {0};
-	prism_query_execute(
-			&ctx->search, query, k, nprobe, mode, rerank, false, &stats);
-	vs_memctx_switch(old);
-	ctx->last_routing_ns = stats.centroid_ns;
+	uint32_t nresults = 0;
 
-	uint32_t nresults = ctx->search.nresults;
-	if (nresults > k)
-		nresults = k;
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		uint32_t ci	  = ctx->search.result_order[i];
-		result_ids[i] = prism_posting_decode_vector_id(
-				ctx->search.candidates[ci].id);
-	}
+	if (!prism_query_ctx_begin(ctx, query, k, nprobe, mode, rerank))
+		return 0;
+	while (nresults < k && prism_query_ctx_next(ctx, &result_ids[nresults]))
+		nresults++;
+	prism_query_ctx_end(ctx);
 
 	return nresults;
 }
@@ -443,10 +477,7 @@ prism_query_exec(
 		return 0;
 
 	if (ctx->has_query_state)
-	{
-		ctx->search.pscan.page_base = ctx->idx->base.page_base;
 		return exec_paged(ctx, query, k, nprobe, mode, rerank, result_ids);
-	}
 	else
 		return exec_fallback(ctx, query, k, nprobe, mode, rerank, result_ids);
 }

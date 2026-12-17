@@ -143,16 +143,6 @@ vs_phase_stats(PG_FUNCTION_ARGS)
 }
 
 /* ----------------------------------------------------------------
- * Scan result entry
- * ---------------------------------------------------------------- */
-
-typedef struct PrismScanResult
-{
-	ItemPointerData tid;
-	Distance		distance;
-} PrismScanResult;
-
-/* ----------------------------------------------------------------
  * Scan state
  * ---------------------------------------------------------------- */
 
@@ -161,12 +151,8 @@ typedef struct PrismScanState
 	/* Common index descriptor (first for cast compatibility) */
 	PrismIndexBase index_base;
 
-	/* Result iterator */
-	PrismScanResult *results;
-	uint32_t		 results_cap;
-	uint32_t		 nresults;
-	uint32_t		 curr;
-	bool			 first;
+	/* The search has yet to run */
+	bool first;
 
 	/* Shared query state. Allocated on the first search rather than at
 	 * beginscan, so it can be sized for the top-k the query actually
@@ -322,9 +308,9 @@ prism_rescan(
 			   orderbys,
 			   scan->numberOfOrderBys * sizeof(ScanKeyData));
 
-	ss->first	 = true;
-	ss->curr	 = 0;
-	ss->nresults = 0;
+	ss->first = true;
+	if (ss->qstate_ready)
+		prism_query_end(&ss->qstate);
 
 	/*
 	 * Size the top-k from the query's LIMIT, if this scan runs under one.
@@ -354,9 +340,8 @@ prism_rescan(
  *                         candidate array of two entries per row
  *   prism_query_state_init  PRISM_QUERY_CAND_PER_K candidates per row and an
  *                         index and a distance for each of them
- *   execute_search        one result slot per row
  *
- * Keep in step with those three. PRISM_QUERY_CAND_PER_K is the same constant
+ * Keep in step with those two. PRISM_QUERY_CAND_PER_K is the same constant
  * the allocator uses.
  *
  * This prices the state as initialized. extract_candidates doubles the
@@ -364,11 +349,10 @@ prism_rescan(
  * allowed for, so a scan can exceed this budget; work_mem bounds what the
  * scan asks for, not the high-water mark of a pathological query.
  */
-#define PRISM_TOP_K_BYTES_PER_ROW                                          \
-	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(VsTopKEntry) +       \
-	 PRISM_QUERY_CAND_PER_K *                                              \
-			 (sizeof(VsTopKEntry) + sizeof(uint32_t) + sizeof(Distance)) + \
-	 sizeof(PrismScanResult))
+#define PRISM_TOP_K_BYTES_PER_ROW                                    \
+	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(VsTopKEntry) + \
+	 PRISM_QUERY_CAND_PER_K *                                        \
+			 (sizeof(VsTopKEntry) + sizeof(uint32_t) + sizeof(Distance)))
 
 /*
  * Rows the top-k may be sized to, from work_mem.
@@ -457,9 +441,9 @@ prism_scan_resolve_top_k(uint32_t scan_bound, double heap_rows)
 }
 
 /*
- * Allocate (or resize) the shared query state and result buffer for a
- * top-k of at least k. prism_query_execute clamps k to the allocated
- * max_k, so undersizing here is what silently truncates results.
+ * Allocate (or resize) the shared query state for a top-k of at least k.
+ * prism_query_begin clamps k to the allocated max_k, so undersizing here
+ * is what silently truncates results.
  *
  * A resize discards the previous state rather than adding to it. Every
  * buffer in it is sized to max_k, and a rescan can resize -- a correlated
@@ -467,10 +451,6 @@ prism_scan_resolve_top_k(uint32_t scan_bound, double heap_rows)
  * would accumulate a full set per resize for the life of the scan.
  * prism_query_state_cleanup owns that: the state holds its buffers in a
  * context of its own.
- *
- * The result array is deliberately not part of that state. It grows with
- * what the rerank returns rather than with the sizing, so it lives in the
- * scan context where repalloc preserves it across a resize.
  */
 static void
 ensure_query_state(PrismScanState *ss, uint32_t k)
@@ -492,16 +472,6 @@ ensure_query_state(PrismScanState *ss, uint32_t k)
 			&ss->qstate, &ss->index_base, max_k, ss->max_nprobe);
 	prism_posting_scan_enable_fastscan(&ss->qstate.pscan, prism_fastscan_bits);
 	ss->qstate_ready = true;
-
-	/* The error-bound rerank can return more than max_k results, so this
-	 * is a starting size; execute_search grows it as needed. */
-	if (ss->results_cap < max_k)
-	{
-		size_t bytes	= max_k * sizeof(PrismScanResult);
-		ss->results		= ss->results ? repalloc(ss->results, bytes)
-									  : palloc(bytes);
-		ss->results_cap = max_k;
-	}
 
 	MemoryContextSwitchTo(old_ctx);
 }
@@ -566,7 +536,7 @@ execute_search(IndexScanDesc scan)
 	PrismQueryStats qstats = {0};
 	ss->storage.read_count = 0;
 
-	prism_query_execute(
+	prism_query_begin(
 			&ss->qstate,
 			qref.data,
 			k,
@@ -617,26 +587,6 @@ execute_search(IndexScanDesc scan)
 		else
 			g_route_le[6]++;
 	}
-
-	/* Copy results from result ordering. The error-bound rerank can return
-	 * more than the beginscan max_k (the rerank set is inflated beyond k to
-	 * guarantee correctness), so grow the result buffer to fit. */
-	uint32_t nresults = ss->qstate.nresults;
-	if (nresults > ss->results_cap)
-	{
-		ss->results =
-				repalloc(ss->results, nresults * sizeof(PrismScanResult));
-		ss->results_cap = nresults;
-	}
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		uint32_t ci		   = ss->qstate.result_order[i];
-		ss->results[i].tid = prism_posting_decode_tid(
-				ss->qstate.candidates[ci].id);
-		ss->results[i].distance = ss->qstate.result_dists[i];
-	}
-	ss->nresults = nresults;
-	ss->curr	 = 0;
 }
 
 /* ----------------------------------------------------------------
@@ -660,21 +610,20 @@ prism_gettuple(IndexScanDesc scan, ScanDirection direction)
 		execute_search(scan);
 	}
 
-	if (ss->curr >= ss->nresults)
+	PrismQueryRow row;
+
+	if (!prism_query_next(&ss->qstate, &row))
 		return false;
 
-	PrismScanResult *entry = &ss->results[ss->curr];
-
-	scan->xs_heaptid = entry->tid;
+	scan->xs_heaptid = prism_posting_decode_tid(row.id);
 
 	/* prism never returns a lossy match: the heap tuple always satisfies
 	 * the original qual, so no recheck is ever needed. */
 	scan->xs_recheck		 = false;
 	scan->xs_recheckorderby	 = false;
-	scan->xs_orderbyvals[0]	 = Float8GetDatum((double)entry->distance);
+	scan->xs_orderbyvals[0]	 = Float8GetDatum((double)row.distance);
 	scan->xs_orderbynulls[0] = ss->null_query;
 
-	ss->curr++;
 	return true;
 }
 

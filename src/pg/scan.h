@@ -89,8 +89,7 @@ void prism_rescan(
 
 /*
  * Return next tuple from scan. Matches amgettuple_function.
- * On first call, runs beam search and caches all results.
- * Subsequent calls iterate through cached results.
+ * The first call runs the search. Every call returns one row of it.
  */
 bool prism_gettuple(IndexScanDesc scan, ScanDirection direction);
 

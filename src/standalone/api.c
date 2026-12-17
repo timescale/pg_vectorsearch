@@ -256,6 +256,41 @@ vs_handle_query(
 			handle->qctx, query, k, nprobe, mode, rerank, result_ids);
 }
 
+bool
+vs_handle_query_pullable(const VsHandle *handle)
+{
+	return handle != NULL && prism_query_ctx_pullable(handle->qctx);
+}
+
+bool
+vs_handle_query_begin(
+		VsHandle	*handle,
+		const float *query,
+		uint32_t	 k,
+		uint32_t	 nprobe,
+		const char	*distance_mode,
+		bool		 rerank)
+{
+	if (handle == NULL)
+		return false;
+
+	VsDistanceMode mode = parse_distance_mode(distance_mode);
+
+	return prism_query_ctx_begin(handle->qctx, query, k, nprobe, mode, rerank);
+}
+
+bool
+vs_handle_query_next(VsHandle *handle, uint32_t *result_id)
+{
+	return prism_query_ctx_next(handle->qctx, result_id);
+}
+
+void
+vs_handle_query_end(VsHandle *handle)
+{
+	prism_query_ctx_end(handle->qctx);
+}
+
 uint64_t
 vs_handle_last_routing_ns(const VsHandle *handle)
 {

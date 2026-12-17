@@ -57,6 +57,25 @@ uint32_t prism_query_exec(
 		bool		   rerank,
 		uint32_t	  *result_ids);
 
+/*
+ * The same query, one row at a time. Begin starts it, next fetches rows
+ * nearest first until it returns false, and end finishes it.
+ *
+ * Begin returns false if the index has no paged posting lists, which is
+ * the only format a query can be pulled from row by row.
+ * prism_query_ctx_pullable says so without running a query.
+ */
+bool prism_query_ctx_pullable(const PrismQueryCtx *ctx);
+bool prism_query_ctx_begin(
+		PrismQueryCtx *ctx,
+		const float	  *query,
+		uint32_t	   k,
+		uint32_t	   nprobe,
+		VsDistanceMode mode,
+		bool		   rerank);
+bool prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id);
+void prism_query_ctx_end(PrismQueryCtx *ctx);
+
 /* Time the last query spent routing to posting lists, in nanoseconds. */
 uint64_t prism_query_ctx_last_routing_ns(const PrismQueryCtx *ctx);
 

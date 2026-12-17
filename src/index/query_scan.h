@@ -12,8 +12,11 @@
  *   PrismQueryState qs;
  *   prism_query_state_init(&qs, &index_base, max_k, max_nprobe);
  *
- *   uint32_t n = prism_query_execute(&qs, query, k, nprobe, mode, &stats);
- *   // Results in qs.candidates[0..n)
+ *   PrismQueryRow row;
+ *   prism_query_begin(&qs, query, k, nprobe, mode, true, false, &stats);
+ *   while (prism_query_next(&qs, &row))
+ *       ...
+ *   prism_query_end(&qs);
  *
  *   prism_query_state_cleanup(&qs);
  */
@@ -136,7 +139,16 @@ typedef struct PrismQueryState
 	uint32_t *result_order;
 	Distance *result_dists;
 	uint32_t  nresults;
+	/* The result prism_query_next returns next */
+	uint32_t next_result;
 } PrismQueryState;
+
+/* One row of a query's result. */
+typedef struct PrismQueryRow
+{
+	uint64_t id; /* encoded TID or vector id */
+	Distance distance;
+} PrismQueryRow;
 
 /* ----------------------------------------------------------------
  * API
@@ -151,7 +163,7 @@ void prism_query_state_init(
 void prism_query_state_cleanup(PrismQueryState *qs);
 
 /*
- * Execute one ANN search query.
+ * Start one ANN search query. The rows come from prism_query_next.
  *
  * Normalizes the query (cosine), runs beam search over centroids,
  * scans posting lists, and collects approximate candidates.
@@ -165,10 +177,31 @@ void prism_query_state_cleanup(PrismQueryState *qs);
  * on something the index cannot see (ORDER BY distance, id). It needs
  * exact distances, so it does nothing without rerank. The extra rows
  * are bounded by the rerank pool.
- *
- * Returns: number of candidates, at most k unless keep_ties pushed a
- * tied run past it. Results are in qs->candidates[0..return_count),
- * sorted by distance ascending. The caller owns reranking (if any).
+ */
+void prism_query_begin(
+		PrismQueryState *qs,
+		const float		*query,
+		uint32_t		 k,
+		uint32_t		 nprobe,
+		VsDistanceMode	 mode,
+		bool			 rerank,
+		bool			 keep_ties,
+		PrismQueryStats *stats);
+
+/*
+ * Fetch the next row of the query, nearest first. Returns false when
+ * there are no more: after k rows, or more where keep_ties extended the
+ * result through a tied run.
+ */
+bool prism_query_next(PrismQueryState *qs, PrismQueryRow *row);
+
+/* Finish the query. The state can then begin another. */
+void prism_query_end(PrismQueryState *qs);
+
+/*
+ * Run a whole query at once, for a caller that wants the result as an
+ * array. Returns the number of rows, which are
+ * qs->candidates[qs->result_order[i]] at distance qs->result_dists[i].
  */
 uint32_t prism_query_execute(
 		PrismQueryState *qs,
