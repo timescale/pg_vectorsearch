@@ -77,6 +77,7 @@ typedef struct
 	const char *posting_reference_format; /* float32 or float16 */
 	int32_t		nworkers;				  /* -1=auto, 0=serial */
 	bool		wait_profile;
+	uint32_t	pull; /* rows to pull from each query, 0 = k at once */
 	bool		help;
 } BenchConfig;
 
@@ -210,6 +211,8 @@ print_usage(CmdContext *ctx)
 	printf("  --soar-lambda <float>  SOAR replication lambda "
 		   "(0=off)\n");
 	printf("  --no-rerank        Skip reranking (return approximate)\n");
+	printf("  --pull <int>       Pull this many rows from each query, one "
+		   "at a time\n");
 	printf("  --fastscan <8|16>  Use VPSHUFB fastscan (8=fast, "
 		   "16=accurate)\n");
 	printf("  --posting-reference-format <float32|float16>  Posting-list "
@@ -249,6 +252,49 @@ parse_build_option(
 	}
 	*value = parsed;
 	return true;
+}
+
+/* Most rows --pull accepts, which keeps the result buffer under 400 MB */
+#define MAX_PULL 100000000
+
+/*
+ * Run one query and return the number of rows it gave. With --pull the
+ * rows are pulled one at a time until the query has no more or config->pull
+ * of them have come.
+ */
+static uint32_t
+run_query(
+		VsHandle		  *handle,
+		const BenchConfig *config,
+		const float		  *qvec,
+		uint32_t		  *result_ids)
+{
+	if (config->pull == 0)
+		return vs_handle_query(
+				handle,
+				qvec,
+				config->k,
+				config->nprobe,
+				config->distance_mode,
+				!config->no_rerank,
+				result_ids);
+
+	uint32_t count = 0;
+
+	if (!vs_handle_query_begin(
+				handle,
+				qvec,
+				config->k,
+				config->nprobe,
+				config->distance_mode,
+				!config->no_rerank))
+		return 0;
+	while (count < config->pull &&
+		   vs_handle_query_next(handle, &result_ids[count]))
+		count++;
+	vs_handle_query_end(handle);
+
+	return count;
 }
 
 int
@@ -291,6 +337,7 @@ cmd_bench_search(CmdContext *ctx)
 			{"fastscan", required_argument, 0, 'X'},
 			{"posting-reference-format", required_argument, 0, 'Y'},
 			{"wait-profile", no_argument, 0, 'Z'},
+			{"pull", required_argument, 0, 'J'},
 			{"boundary-epsilon", required_argument, 0, 'B'},
 			{"soar-lambda", required_argument, 0, 'S'},
 			{"workers", required_argument, 0, 'w'},
@@ -401,6 +448,14 @@ cmd_bench_search(CmdContext *ctx)
 		case 'Z':
 			config.wait_profile = true;
 			break;
+		case 'J':
+		{
+			int64_t pull;
+			if (!parse_build_option("--pull", optarg, 1, MAX_PULL, &pull))
+				return 1;
+			config.pull = (uint32_t)pull;
+			break;
+		}
 		case 'S':
 			config.soar_lambda = atof(optarg);
 			break;
@@ -620,12 +675,37 @@ cmd_bench_search(CmdContext *ctx)
 		return 1;
 	}
 
-	uint32_t *result_ids = malloc(config.k * sizeof(uint32_t));
-	double	  recall_sum = 0.0;
-	double	  lat_sum	 = 0.0;
-	double	  route_sum	 = 0.0;
-	double	  lat_min	 = 1e30;
-	double	  lat_max	 = 0.0;
+	/* Rows asked of each query, which recall is measured over */
+	uint32_t  depth		 = config.pull > 0 ? config.pull : config.k;
+	uint32_t *result_ids = malloc(depth * sizeof(uint32_t));
+
+	if (result_ids == NULL)
+	{
+		fprintf(stderr, "Error: out of memory for %u result rows\n", depth);
+		vs_handle_destroy(handle);
+		free(query_vecs);
+		free(gt_neighbors);
+		return 1;
+	}
+	/* The ground truth may be shallower than the rows asked for */
+	uint32_t recall_depth = depth < gt_k ? depth : gt_k;
+
+	if (config.pull > 0 && !vs_handle_query_pullable(handle))
+	{
+		fprintf(stderr,
+				"Error: --pull needs an index with paged posting lists\n");
+		free(result_ids);
+		vs_handle_destroy(handle);
+		free(query_vecs);
+		free(gt_neighbors);
+		return 1;
+	}
+	uint64_t rows_sum	= 0;
+	double	 recall_sum = 0.0;
+	double	 lat_sum	= 0.0;
+	double	 route_sum	= 0.0;
+	double	 lat_min	= 1e30;
+	double	 lat_max	= 0.0;
 
 	printf("Querying: %u queries x %u runs, k=%u, nprobe=%u, "
 		   "centroid=%s, posting=%s, layout=%s, mode=%s\n",
@@ -670,13 +750,10 @@ cmd_bench_search(CmdContext *ctx)
 	for (uint32_t w = 0; w < config.warmup; w++)
 	{
 		uint32_t qi = w % nqueries;
-		vs_handle_query(
+		run_query(
 				handle,
+				&config,
 				query_vecs + (size_t)qi * config.dim,
-				config.k,
-				config.nprobe,
-				config.distance_mode,
-				!config.no_rerank,
 				result_ids);
 	}
 
@@ -696,15 +773,8 @@ cmd_bench_search(CmdContext *ctx)
 			const float *qvec = query_vecs + (size_t)q * config.dim;
 
 			uint64_t t_start = bench_now_ns();
-			uint32_t count	 = vs_handle_query(
-					  handle,
-					  qvec,
-					  config.k,
-					  config.nprobe,
-					  config.distance_mode,
-					  !config.no_rerank,
-					  result_ids);
-			uint64_t t_end = bench_now_ns();
+			uint32_t count	 = run_query(handle, &config, qvec, result_ids);
+			uint64_t t_end	 = bench_now_ns();
 
 			double lat_us = (double)(t_end - t_start) / 1000.0;
 			lat_sum += lat_us;
@@ -720,11 +790,13 @@ cmd_bench_search(CmdContext *ctx)
 			}
 
 			/* Recall (only on first run) */
+			if (r == 0)
+				rows_sum += count;
 			if (r == 0 && gt_neighbors != NULL && count > 0)
 			{
 				uint32_t hits  = 0;
-				uint32_t res_k = count < config.k ? count : config.k;
-				uint32_t g_k   = config.k < gt_k ? config.k : gt_k;
+				uint32_t res_k = count < depth ? count : depth;
+				uint32_t g_k   = recall_depth;
 				for (uint32_t i = 0; i < res_k; i++)
 				{
 					for (uint32_t g = 0; g < g_k; g++)
@@ -765,8 +837,17 @@ cmd_bench_search(CmdContext *ctx)
 		   info.posting_reference_format,
 		   config.nprobe,
 		   config.k);
+	double avg_rows = (double)rows_sum / nqueries;
+
+	if (config.pull > 0)
+		printf("  Rows pulled: %.1f of %u\n", avg_rows, config.pull);
 	if (gt_neighbors != NULL)
-		printf("  Recall@%u:   %.4f\n", config.k, recall);
+	{
+		printf("  Recall@%u:   %.4f", recall_depth, recall);
+		if (recall_depth < depth)
+			printf(" (in the %u rows asked for)", depth);
+		printf("\n");
+	}
 	printf("  Avg latency: %.2f us\n", avg_lat);
 	printf("  Avg routing: %.2f us\n", avg_route);
 	printf("  Min latency: %.2f us\n", lat_min);
@@ -783,6 +864,8 @@ cmd_bench_search(CmdContext *ctx)
 		kv_obj_put(root, "nlist", kv_int(info.nlist));
 		kv_obj_put(root, "nprobe", kv_int(config.nprobe));
 		kv_obj_put(root, "k", kv_int(config.k));
+		if (config.pull > 0)
+			kv_obj_put(root, "pull", kv_int(config.pull));
 		kv_obj_put(root, "queries", kv_int(nqueries));
 		kv_obj_put(root, "runs", kv_int(config.runs));
 		if (config.hdf5_path != NULL)
@@ -799,6 +882,8 @@ cmd_bench_search(CmdContext *ctx)
 				(double)mem_growth,
 				"query_mem_growth_bytes");
 		kv_arr_add_metric(metrics, "s", build_ms / 1000.0, "build_s");
+		if (config.pull > 0)
+			kv_arr_add_metric(metrics, "rows", avg_rows, "rows_pulled");
 		if (gt_neighbors != NULL)
 			kv_arr_add_metric(metrics, "ratio", recall, "recall");
 		kv_obj_put(root, "metrics", metrics);
