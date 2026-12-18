@@ -240,7 +240,7 @@ prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id)
 	if (!prism_query_next(&ctx->search, &row))
 		return false;
 
-	*result_id = prism_posting_decode_vector_id(row.id);
+	*result_id = prism_posting_get_vector_id(&row.tid);
 	return true;
 }
 

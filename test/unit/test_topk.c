@@ -948,3 +948,68 @@ TEST(topk_extract_grows_dedup_set_once)
 
 	vs_topk_cleanup(&topk);
 }
+
+/*
+ * Selecting the nearest of many entries, which takes the sampled pivot.
+ * `distinct` is how many different distances the entries have, so a
+ * small number makes long runs of equal distances.
+ */
+static void
+select_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
+{
+	enum
+	{
+		N = 5000
+	};
+
+	VsTopKEntry *entries = vs_alloc(N * sizeof(VsTopKEntry));
+	uint32_t	 state	 = 12345;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		state	   = state * 1664525u + 1013904223u;
+		entries[i] = (VsTopKEntry){
+				.id		  = i + 1,
+				.distance = (Distance)((state >> 8) % distinct),
+		};
+	}
+
+	vs_topk_entries_select_nearest(entries, N, want);
+
+	Distance farthest_front = -INFINITY;
+	Distance nearest_back	= INFINITY;
+	uint64_t id_sum			= 0;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		Distance d = entries[i].distance;
+
+		if (i < want && d > farthest_front)
+			farthest_front = d;
+		if (i >= want && d < nearest_back)
+			nearest_back = d;
+		id_sum += entries[i].id;
+	}
+	ASSERT_TRUE(
+			farthest_front <= nearest_back,
+			"the front holds the nearest entries");
+	ASSERT_EQ((uint64_t)N * (N + 1) / 2, id_sum, "no entry lost or doubled");
+
+	vs_free(entries);
+}
+
+TEST(topk_select_nearest_of_many)
+{
+	select_nearest_of_many(result, 1, 1000000);
+	select_nearest_of_many(result, 600, 1000000);
+	select_nearest_of_many(result, 2500, 1000000);
+	select_nearest_of_many(result, 4400, 1000000);
+	select_nearest_of_many(result, 4999, 1000000);
+}
+
+TEST(topk_select_nearest_with_equal_distances)
+{
+	select_nearest_of_many(result, 600, 7);
+	select_nearest_of_many(result, 2500, 2);
+	select_nearest_of_many(result, 4400, 1);
+}

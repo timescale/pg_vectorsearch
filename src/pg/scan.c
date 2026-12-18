@@ -183,6 +183,9 @@ typedef struct PrismScanState
 
 	MemoryContext scan_ctx;
 
+	/* Holds what one pull allocates while reranking. Reset after it. */
+	MemoryContext pull_ctx;
+
 	/*
 	 * Reads the query vector out of the ORDER BY argument: the opclass input
 	 * type bound to this index's dimension, plus the conversion buffer a
@@ -200,7 +203,18 @@ const PrismScanStats *
 prism_scan_get_stats(IndexScanDesc scan)
 {
 	PrismScanState *ss = (PrismScanState *)scan->opaque;
-	return ss ? &ss->stats : NULL;
+
+	if (ss == NULL)
+		return NULL;
+
+	/* A scan pulled past its top-k has reranked more since the search. */
+	if (ss->qstate_ready)
+	{
+		ss->stats.rerank_candidates = (uint32_t)ss->qstate.rows_reranked;
+		ss->stats.rerank_ns			= ss->qstate.rerank_ns;
+		ss->stats.storage_reads		= ss->storage.read_count;
+	}
+	return &ss->stats;
 }
 
 /* ----------------------------------------------------------------
@@ -225,7 +239,9 @@ prism_beginscan(Relation index, int nkeys, int norderbys)
 
 	PrismScanState *ss = palloc0(sizeof(PrismScanState));
 	ss->scan_ctx	   = scan_ctx;
-	ss->first		   = true;
+	ss->pull_ctx	   = AllocSetContextCreate(
+			  scan_ctx, "prism scan pull", ALLOCSET_SMALL_SIZES);
+	ss->first = true;
 
 	/* Immutable index parameters from the per-backend cache (metapage read at
 	 * most once per backend). */
@@ -328,31 +344,37 @@ prism_rescan(
 	ss->scan_bound = prism_scan_bound(scan, &ss->keep_ties);
 }
 
+/* Reranked rows held per row of top-k, for pricing (see below) */
+#define PRISM_RERANKED_PER_K 8
+
 /*
  * Bytes the scan commits per row its top-k can return.
  *
  * Every allocation that scales with k, and none scale with the vector
- * dimension. Sizing this from anything less makes the work_mem ceiling
- * below a fiction: the extraction buffer alone is PRISM_QUERY_CAND_PER_K
- * entries per row, which dominates the rest by an order of magnitude.
+ * dimension. The scored rows a scan holds dominate, at an expected
+ * PRISM_QUERY_CAND_PER_K of them for each row of k.
  *
- *   vs_topk_init         one upper bound and one id per row, plus a
- *                         candidate array of two entries per row
- *   prism_query_state_init  PRISM_QUERY_CAND_PER_K candidates per row and an
- *                         index and a distance for each of them
+ *   vs_topk_init       one upper bound and one id per row, and the
+ *                      scored rows, which the candidate store works on
+ *                      in place
+ *   prism_query_next   the reranked rows, which are about a rerank pool
+ *                      of entries, and the store's set of the ids it has
+ *                      given out, at up to four slots for each of those.
+ *                      The pool is 3 * nprobe^0.15 rows per row of k,
+ *                      which PRISM_RERANKED_PER_K covers up to an nprobe
+ *                      of several hundred. One more entry is the row in
+ *                      the batch.
  *
- * Keep in step with those two. PRISM_QUERY_CAND_PER_K is the same constant
- * the allocator uses.
- *
- * This prices the state as initialized. extract_candidates doubles the
- * extraction arrays if a query admits more candidates than the sizing
- * allowed for, so a scan can exceed this budget; work_mem bounds what the
- * scan asks for, not the high-water mark of a pathological query.
+ * This prices the state a query is expected to reach. A query whose
+ * error bounds let more rows through holds more, and so does a scan
+ * pulled far past its top-k, whose set of given ids keeps growing.
+ * work_mem bounds what the scan asks for, not the high-water mark of
+ * such a query.
  */
-#define PRISM_TOP_K_BYTES_PER_ROW                                    \
-	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(VsTopKEntry) + \
-	 PRISM_QUERY_CAND_PER_K *                                        \
-			 (sizeof(VsTopKEntry) + sizeof(uint32_t) + sizeof(Distance)))
+#define PRISM_TOP_K_BYTES_PER_ROW                                \
+	(sizeof(Distance) + sizeof(uint64_t) + sizeof(VsTopKEntry) + \
+	 PRISM_QUERY_CAND_PER_K * sizeof(VsTopKEntry) +              \
+	 PRISM_RERANKED_PER_K * (sizeof(VsTopKEntry) + 4 * sizeof(uint64_t)))
 
 /*
  * Rows the top-k may be sized to, from work_mem.
@@ -553,7 +575,7 @@ execute_search(IndexScanDesc scan)
 	ss->stats.posting_pages_read	  = qstats.posting_pages_read;
 	ss->stats.posting_pages_skipped	  = qstats.posting_pages_skipped;
 	ss->stats.posting_entries_scanned = qstats.posting_entries_scanned;
-	ss->stats.rerank_candidates		  = ss->qstate.ncandidates;
+	ss->stats.rerank_candidates		  = (uint32_t)ss->qstate.rows_reranked;
 	ss->stats.rerank_results		  = ss->qstate.nresults;
 	ss->stats.storage_reads			  = ss->storage.read_count;
 	ss->stats.top_k					  = k;
@@ -611,15 +633,30 @@ prism_gettuple(IndexScanDesc scan, ScanDirection direction)
 	}
 
 	PrismQueryRow row;
+	MemoryContext old_ctx = MemoryContextSwitchTo(ss->pull_ctx);
+	bool		  found	  = prism_query_next(&ss->qstate, &row);
 
-	if (!prism_query_next(&ss->qstate, &row))
+	MemoryContextSwitchTo(old_ctx);
+	MemoryContextReset(ss->pull_ctx);
+	if (!found)
 		return false;
 
-	scan->xs_heaptid = prism_posting_decode_tid(row.id);
+	scan->xs_heaptid = row.tid;
 
 	/* prism never returns a lossy match: the heap tuple always satisfies
 	 * the original qual, so no recheck is ever needed. */
-	scan->xs_recheck		 = false;
+	scan->xs_recheck = false;
+
+	/*
+	 * The scan reports its output as ordered, which is what lets the
+	 * planner use the index for an ORDER BY at all. That holds exactly for
+	 * the first batch, the top-k. Rows past it come in batches that are
+	 * each sorted but not sorted against each other, and this is intended
+	 * (see prism_query_next). PostgreSQL passes that order through. A
+	 * query that needs one exact order has to sort again above the scan.
+	 * Asking for an ORDER BY recheck would not restore it, because the
+	 * executor then expects rows in the order of a lower bound.
+	 */
 	scan->xs_recheckorderby	 = false;
 	scan->xs_orderbyvals[0]	 = Float8GetDatum((double)row.distance);
 	scan->xs_orderbynulls[0] = ss->null_query;

@@ -560,6 +560,11 @@ prism_index_base_init(Relation index, PrismIndexBase *base)
 	base->fastscan			   = c->has_fastscan ? prism_fastscan_bits : 0;
 	base->centroid_error_scale = (float)prism_centroid_error_scale;
 	base->centroid_beam_scale  = (float)prism_centroid_beam_scale;
+
+	const PrismOptions *opts = (const PrismOptions *)index->rd_options;
+
+	base->has_replicas = opts == NULL || opts->soar_lambda > 0.0 ||
+						 opts->boundary_epsilon > 0.0;
 }
 
 void

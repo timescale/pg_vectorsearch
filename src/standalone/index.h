@@ -53,9 +53,6 @@ typedef struct ArrayPageStorage
 	const float	   *all_vectors; /* for reranking (NULL if not set) */
 	uint32_t		nvecs;
 	DistanceMetric	metric;
-	VsTopK			rerank_topk;	/* pre-allocated, reset per query */
-	VsTopKEntry	   *rerank_entries; /* pre-allocated extraction buffer */
-	uint32_t		rerank_cap;		/* entries buffer capacity */
 } ArrayPageStorage;
 
 /* ----------------------------------------------------------------
