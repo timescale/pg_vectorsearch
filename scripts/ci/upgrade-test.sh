@@ -173,6 +173,8 @@ echo "==> Starting a scratch server"
     echo "unix_socket_directories = '$WORK'"
     echo "search_path = 'public'"
     echo "logging_collector = on"
+    # build_logging reads one log file by name, so it must not rotate.
+    echo "log_rotation_age = 0"
 } >>"$WORK/data/postgresql.conf"
 "$BINDIR/pg_ctl" -D "$WORK/data" -l "$WORK/server.log" -w start >/dev/null
 

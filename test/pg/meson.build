@@ -16,11 +16,14 @@ else
     # on so build_logging.sql can read the server log via pg_current_logfile()
     # (it asserts the build-introspection log output); harmless for the other
     # tests, which do not read the log.
+    # The log is not rotated by age, since the test reads one file by name and
+    # a run that crosses midnight would otherwise move on to a new one.
     pg_test_conf = configure_file(
       output: 'pgvs_test.conf',
       command: ['sh', '-c',
         'printf "search_path = \'public\'\\n' +
-        'logging_collector = on\\n" > @OUTPUT@'],
+        'logging_collector = on\\n' +
+        'log_rotation_age = 0\\n" > @OUTPUT@'],
     )
 
     # scripts/ci/upgrade-test.sh reads this list to run the same tests
