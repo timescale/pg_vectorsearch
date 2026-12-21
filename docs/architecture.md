@@ -553,7 +553,25 @@ providing both performance isolation and predictable access patterns.
    c. Filter candidates: keep if lower_bound ≤ k-th best
 4. Re-rank surviving candidates (~1-5%) with full precision
 5. Return top-k results
+6. If the executor asks for more rows, re-rank further candidates in
+   batches and return each batch
 ```
+
+**Rows past the top-k**: every candidate that survives step 3 waits in a
+candidate store (`src/index/candidate_store.h`) until it is re-ranked. The
+first re-rank takes the nearest candidates by approximate distance, up to
+the rerank pool, and the top-k comes from those. A scan that is pulled
+further takes more candidates from the store, re-ranks them, and returns
+the nearest re-ranked rows a batch of k at a time, until the store is
+empty. Each refill skips rows nearer than the last row returned, keeping
+the whole scan ordered. No further posting lists are read.
+
+The array store selects progressively larger runs, even when replicas
+require several selections to fill a batch. It tracks up to 2,048 distinct
+ids in a hash table. Before a take would exceed that budget, the store
+sorts the remaining candidates by id and distance and removes duplicates
+in place. The posting scan's candidate buffer can still exceed `work_mem`
+when many rows pass the error bounds.
 
 **Beam search**: Centroid routing uses level-by-level beam search
 (`prism_centroid_beam_search`) rather than best-first search. This maps well

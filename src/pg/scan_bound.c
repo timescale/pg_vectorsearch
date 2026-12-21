@@ -6,16 +6,8 @@
  *
  * The index AM API never tells a scan how many rows the query wants: the
  * executor pulls one tuple at a time until the Limit node above it is
- * satisfied. A prism scan computes its whole top-k on the first fetch,
- * so it has to know k up front or it emits a fixed default and a larger
- * LIMIT silently comes up short.
- *
- * Knowing k up front is also what makes the rows it returns correctly
- * ordered: the whole top-k is elected in one pass over the probed
- * clusters, so every row is ranked against every candidate. A scan that
- * instead resumed once its budget ran out could only rank the newcomers
- * against each other, and might find one nearer than a row it has already
- * returned -- ordering the caller cannot rely on.
+ * satisfied. Sizing the first batch to the LIMIT improves recall. A later
+ * rerank must skip any candidate nearer than the last row already returned.
  *
  * A scan therefore asks, at rescan, whether it runs under a Limit. The
  * hook below only records which query is executing; the search runs

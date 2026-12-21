@@ -112,10 +112,11 @@ uint32_t vs_handle_query(
 		uint32_t	*result_ids);
 
 /*
- * The same query, one row at a time. Begin starts it, next fetches rows
- * nearest first until it returns false, and end finishes it. Begin
- * returns false if the index cannot be queried row by row, which
- * vs_handle_query_pullable tells without running a query.
+ * Begin sizes the first batch to min(k, max_k). Next returns rows nearest
+ * first, continuing past that batch until the candidates run out. Call end
+ * to stop early, for example after k rows. Begin returns false if the
+ * index cannot be queried row by row. Use vs_handle_query_pullable to
+ * check for support without running a query.
  */
 bool vs_handle_query_pullable(const VsHandle *handle);
 bool vs_handle_query_begin(

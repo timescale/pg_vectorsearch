@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "algo/distance_sort.h"
 #include "algo/topk.h"
 #include "core/idset.h"
 #include "core/memory.h"
@@ -597,11 +598,50 @@ dedup_sorted_prefix(
 	return w;
 }
 
+/* Ranges at least this long get their pivot from a sample. */
+#define QUICKSELECT_SAMPLE_MIN 512
+#define QUICKSELECT_NSAMPLES   63
+/* How many sample ranks past the boundary the pivot is taken from. */
+#define QUICKSELECT_SAMPLE_MARGIN 3
+
+/*
+ * Choose a pivot from results[lo, hi). The selection boundary `want`
+ * is an index in results, so the range needs `want - lo` entries on
+ * the left. Sample a rank slightly into the longer side to discard
+ * most of that side in one pass when the boundary is near an end.
+ */
+static Distance
+sampled_pivot(
+		const VsTopKEntry *results, uint32_t lo, uint32_t hi, uint32_t want)
+{
+	Distance sample[QUICKSELECT_NSAMPLES];
+	uint32_t n	  = hi - lo;
+	uint32_t step = n / QUICKSELECT_NSAMPLES;
+
+	for (uint32_t i = 0; i < QUICKSELECT_NSAMPLES; i++)
+		sample[i] = results[lo + i * step + step / 2].distance;
+	vs_distance_insertion_sort(sample, NULL, QUICKSELECT_NSAMPLES);
+
+	uint32_t before = want - lo;
+	int32_t	 rank	= (int32_t)((uint64_t)before * QUICKSELECT_NSAMPLES / n);
+
+	if (before <= n / 2)
+		rank += QUICKSELECT_SAMPLE_MARGIN;
+	else
+		rank -= QUICKSELECT_SAMPLE_MARGIN;
+	if (rank < 0)
+		rank = 0;
+	if (rank > QUICKSELECT_NSAMPLES - 1)
+		rank = QUICKSELECT_NSAMPLES - 1;
+	return sample[rank];
+}
+
 /*
  * Partially order `results` so the `want` smallest-distance entries
  * occupy the front (in arbitrary order within each side). Iterative
- * Hoare quickselect with median-of-three pivots: expected O(n), no
- * recursion, no external randomness.
+ * Hoare quickselect, with the pivot from a sample for a long range and
+ * the median of three otherwise: expected O(n), no recursion, no
+ * external randomness.
  */
 static void
 quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
@@ -610,19 +650,26 @@ quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
 
 	while (hi - lo > 1 && want > lo && want < hi)
 	{
-		uint32_t mid = lo + (hi - lo) / 2;
-		Distance a	 = results[lo].distance;
-		Distance b	 = results[mid].distance;
-		Distance c	 = results[hi - 1].distance;
 		Distance pivot;
-		if ((a <= b && b <= c) || (c <= b && b <= a))
-			pivot = b;
-		else if ((b <= a && a <= c) || (c <= a && a <= b))
-			pivot = a;
-		else
-			pivot = c;
 
-		/* The median-of-three pivot exists in the range, so each scan
+		if (hi - lo >= QUICKSELECT_SAMPLE_MIN)
+			pivot = sampled_pivot(results, lo, hi, want);
+		else
+		{
+			uint32_t mid = lo + (hi - lo) / 2;
+			Distance a	 = results[lo].distance;
+			Distance b	 = results[mid].distance;
+			Distance c	 = results[hi - 1].distance;
+
+			if ((a <= b && b <= c) || (c <= b && b <= a))
+				pivot = b;
+			else if ((b <= a && a <= c) || (c <= a && a <= b))
+				pivot = a;
+			else
+				pivot = c;
+		}
+
+		/* The pivot is a distance from the range, so each scan
 		 * has a stopper; the explicit bounds checks make that local
 		 * rather than an invariant to trust (j is unsigned, so an
 		 * unchecked descent past lo would wrap). */
@@ -659,6 +706,27 @@ quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
  * Extract sorted
  * ---------------------------------------------------------------- */
 
+/* The destination may be the candidate buffer itself. */
+static inline uint32_t
+copy_survivors(const VsTopK *topk, VsTopKEntry *results)
+{
+	Distance threshold = vs_topk_threshold(topk);
+	uint32_t out	   = 0;
+
+	for (uint32_t i = 0; i < topk->cand_count; i++)
+	{
+		const VsTopKEntry *entry = &topk->candidates[i];
+
+		if (entry->distance - entry->error <= threshold)
+		{
+			if (&results[out] != entry)
+				results[out] = *entry;
+			out++;
+		}
+	}
+	return out;
+}
+
 /* The uncapped form of vs_topk_extract_sorted_capped. */
 void
 vs_topk_extract_sorted(VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
@@ -674,29 +742,17 @@ vs_topk_extract_sorted(VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
  * loose threshold admits most scanned entries, every SOAR replica
  * included -- so sorting all survivors is wasted work when only a
  * small prefix is kept. A quickselect partition narrows to the
- * smallest 3*cap entries first: every id occurs at most twice (primary
- * posting plus at most one SOAR replica), so the smallest 2*cap
- * entries already contain the best cap unique ids and 3*cap leaves
- * margin.
+ * smallest VS_TOPK_ENTRIES_PER_ID entries per id kept first.
  */
 void
 vs_topk_extract_sorted_capped(
 		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out, uint32_t cap)
 {
-	Distance threshold = vs_topk_threshold(topk);
-
-	uint32_t out = 0;
-	for (uint32_t i = 0; i < topk->cand_count; i++)
-	{
-		Distance lb = topk->candidates[i].distance - topk->candidates[i].error;
-		if (lb <= threshold)
-			results[out++] = topk->candidates[i];
-	}
-
+	uint32_t out = copy_survivors(topk, results);
 	uint32_t sel = out;
-	if (cap > 0 && out > cap * 3)
+	if (cap > 0 && out / VS_TOPK_ENTRIES_PER_ID > cap)
 	{
-		sel = cap * 3;
+		sel = cap * VS_TOPK_ENTRIES_PER_ID;
 		quickselect_by_distance(results, out, sel);
 	}
 
@@ -704,6 +760,112 @@ vs_topk_extract_sorted_capped(
 		qsort(results, sel, sizeof(VsTopKEntry), cmp_by_distance);
 
 	*count_out = dedup_sorted_prefix(topk, results, sel, cap);
+}
+
+/* Compact in place so the candidate store can reuse the buffer. */
+VsTopKEntry *
+vs_topk_survivors(VsTopK *topk, uint32_t *count_out)
+{
+	topk->cand_count = copy_survivors(topk, topk->candidates);
+	*count_out		 = topk->cand_count;
+	return topk->candidates;
+}
+
+/* Whether a comes before b by distance, and by id at equal distance. */
+static inline bool
+entry_before(const VsTopKEntry *a, const VsTopKEntry *b)
+{
+	if (a->distance != b->distance)
+		return a->distance < b->distance;
+	return a->id < b->id;
+}
+
+static int
+cmp_by_distance_then_id(const void *a, const void *b)
+{
+	const VsTopKEntry *ea = (const VsTopKEntry *)a;
+	const VsTopKEntry *eb = (const VsTopKEntry *)b;
+
+	return (int)entry_before(eb, ea) - (int)entry_before(ea, eb);
+}
+
+void
+vs_topk_entries_select_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want < n)
+		quickselect_by_distance(entries, n, want);
+}
+
+/*
+ * Of the entries tied at the cut after `want`, bring those with the
+ * smallest ids to the front. The front already holds the nearest.
+ */
+static void
+settle_cut_ties_by_id(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	Distance cut = entries[0].distance;
+
+	for (uint32_t i = 1; i < want; i++)
+		if (entries[i].distance > cut)
+			cut = entries[i].distance;
+
+	/* Gather the run at the cut around it, from both sides. */
+	uint32_t end = want;
+
+	for (uint32_t i = want; i < n; i++)
+	{
+		if (entries[i].distance != cut)
+			continue;
+
+		VsTopKEntry tied = entries[i];
+
+		entries[i]	   = entries[end];
+		entries[end++] = tied;
+	}
+	if (end == want)
+		return;
+
+	uint32_t start = want;
+
+	for (uint32_t i = want; i-- > 0;)
+	{
+		if (entries[i].distance != cut)
+			continue;
+
+		VsTopKEntry tied = entries[i];
+
+		entries[i]	   = entries[--start];
+		entries[start] = tied;
+	}
+
+	qsort(entries + start,
+		  end - start,
+		  sizeof(VsTopKEntry),
+		  cmp_by_distance_then_id);
+}
+
+void
+vs_topk_entries_select_nearest_by_id(
+		VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want < n && want > 0)
+	{
+		quickselect_by_distance(entries, n, want);
+		settle_cut_ties_by_id(entries, n, want);
+	}
+}
+
+/* Resolve ties across the cut before sorting just the selected prefix. */
+uint32_t
+vs_topk_entries_sort_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want > n)
+		want = n;
+	vs_topk_entries_select_nearest_by_id(entries, n, want);
+
+	if (want > 1)
+		qsort(entries, want, sizeof(VsTopKEntry), cmp_by_distance_then_id);
+	return want;
 }
 
 uint32_t
@@ -724,23 +886,13 @@ vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep)
 /*
  * Same as vs_topk_extract_sorted but skips the duplicate-id pass.
  * For callers whose ids are unique by construction (array indices,
- * beam-search buffer positions), the dedup scan can never remove
- * anything and is quadratic in the survivor count.
+ * beam-search buffer positions), the dedup scan can never remove anything.
  */
 void
 vs_topk_extract_sorted_unique(
 		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
 {
-	Distance threshold = vs_topk_threshold(topk);
-
-	/* Filter stale candidates and copy survivors to results */
-	uint32_t out = 0;
-	for (uint32_t i = 0; i < topk->cand_count; i++)
-	{
-		Distance lb = topk->candidates[i].distance - topk->candidates[i].error;
-		if (lb <= threshold)
-			results[out++] = topk->candidates[i];
-	}
+	uint32_t out = copy_survivors(topk, results);
 
 	/* Sort by distance ascending */
 	if (out > 1)

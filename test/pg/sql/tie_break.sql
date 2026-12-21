@@ -101,10 +101,9 @@ SELECT count(*) AS plain_rows FROM (
     ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8)
     LIMIT 20) t;
 
--- The reach is the rerank pool. WITH TIES asks for the whole run, so
--- the rows it returns measure how far the run survived: the default
--- pool holds all 30, a pool lowered to the query's own k leaves no room
--- past k and returns 20. That is the documented cost of the setting.
+-- WITH TIES asks for the whole run of 30. The default rerank pool holds
+-- all of it. A pool lowered to the query's own k holds 20, and the scan
+-- reranks the rest of the run when the executor asks for more rows.
 SELECT count(*) AS with_ties_default_pool FROM (
     SELECT id FROM tie_break_test
     ORDER BY v <-> '[1,1,1,1,1,1,1,1]'::vec32(8)

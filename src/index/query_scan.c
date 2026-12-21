@@ -107,13 +107,14 @@ prism_query_state_init(
 	/* Top-K */
 	vs_topk_init(&qs->topk, max_k);
 
-	/* Candidate extraction buffer */
-	qs->cand_cap   = max_k * PRISM_QUERY_CAND_PER_K;
-	qs->candidates = vs_alloc(qs->cand_cap * sizeof(VsTopKEntry));
-
-	/* Result ordering */
-	qs->result_order = vs_alloc(qs->cand_cap * sizeof(uint32_t));
-	qs->result_dists = vs_alloc(qs->cand_cap * sizeof(Distance));
+	/* The chain rows are pulled through */
+	prism_source_init(&qs->source_stage, qs->memctx, index->has_replicas);
+	prism_rerank_init(&qs->rerank_stage, qs->memctx);
+	prism_queue_init(&qs->queue_stage, qs->memctx);
+	prism_batch_init(&qs->batch_stage);
+	prism_stage_add_child(&qs->rerank_stage.base, &qs->source_stage.base);
+	prism_stage_add_child(&qs->queue_stage.base, &qs->rerank_stage.base);
+	prism_stage_add_child(&qs->batch_stage.base, &qs->queue_stage.base);
 
 	/* Posting scan iterator */
 	uint32_t max_entries = prism_posting_max_entries(dim);
@@ -674,37 +675,6 @@ scan_clusters(
 	}
 }
 
-static uint32_t
-extract_candidates(PrismQueryState *qs, uint32_t cap)
-{
-	if (qs->topk.cand_count > qs->cand_cap)
-	{
-		/* Grow geometrically so a run of gradually larger queries does
-		 * not realloc+copy on every step to the high-water mark. */
-		uint32_t want = qs->cand_cap * 2;
-		if (want < qs->topk.cand_count)
-			want = qs->topk.cand_count;
-		qs->cand_cap = want;
-
-		/* The buffers outlive the query, whose context the caller may
-		 * reset. Their contents are rewritten below. */
-		VsMemCtx caller_ctx = vs_memctx_switch(qs->memctx);
-
-		vs_free(qs->candidates);
-		vs_free(qs->result_order);
-		vs_free(qs->result_dists);
-		qs->candidates	 = vs_alloc(qs->cand_cap * sizeof(VsTopKEntry));
-		qs->result_order = vs_alloc(qs->cand_cap * sizeof(uint32_t));
-		qs->result_dists = vs_alloc(qs->cand_cap * sizeof(Distance));
-		vs_memctx_switch(caller_ctx);
-	}
-
-	uint32_t ncands;
-	vs_topk_extract_sorted_capped(&qs->topk, qs->candidates, &ncands, cap);
-	qs->ncandidates = ncands;
-	return ncands;
-}
-
 /* Monotonic nanosecond clock for per-phase query instrumentation. */
 static inline uint64_t
 prism_query_now_ns(void)
@@ -712,6 +682,23 @@ prism_query_now_ns(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+/*
+ * Make the batch, which is the nearest k rows the chain has, or with
+ * keep_ties also the rows tied with the last.
+ */
+static void
+make_batch(PrismQueryState *qs)
+{
+	uint32_t n;
+	uint32_t flags = qs->keep_ties ? PRISM_TAKE_WITH_TIES : 0;
+
+	qs->batch = (VsTopKEntry *)
+			prism_stage_take(&qs->batch_stage.base, qs->k, flags, &n);
+	qs->batch_len	  = qs->batch != NULL ? n : 0;
+	qs->batch_next	  = 0;
+	qs->rows_reranked = qs->source_stage.rows_given;
 }
 
 uint32_t
@@ -751,8 +738,7 @@ prism_query_route(
  * recall-neutral, but oversized at every nprobe on that sweep -- e.g.
  * 2-4x more pool than needed below nprobe=80, wasting rerank work
  * without buying recall. -1 disables the cap entirely; positive values
- * are absolute. The effective cap is never below k, so a cap can never
- * truncate the result set. */
+ * apply to each rerank. The effective cap is never below k. */
 #define PRISM_RERANK_POOL_AUTO_COEFF 3.0
 #define PRISM_RERANK_POOL_AUTO_EXP	 0.15
 
@@ -769,10 +755,9 @@ prism_query_set_rerank_pool(int32_t n)
  * the query will return, and nprobe, the number of posting lists it will
  * scan -- as far as that can be known without running the scan.
  *
- * A return of 0 means the pool is uncapped: it is the value
- * vs_topk_extract_sorted_capped reads as "keep every survivor", so 0 is
- * the widest possible pool and not the narrowest. Callers that price the
- * pool have to special-case it.
+ * A return of 0 means the pool is uncapped and every scored row is
+ * reranked, so 0 is the widest possible pool and not the narrowest.
+ * Callers that price the pool have to special-case it.
  *
  * Shared with the cost model, which has to price the fetches the scan will
  * actually make. The scan adds one term this cannot: a floor at an eighth of
@@ -880,8 +865,6 @@ run_query(
 
 	/* Rerank-pool cap: the first `pool` candidates by approximate
 	 * distance are the most promising; see prism_query_set_rerank_pool.
-	 * Resolved before extraction so the extract can select the capped
-	 * prefix instead of fully sorting an unbounded survivor set.
 	 *
 	 * The automatic cap also scales with the candidate-buffer
 	 * population, which directly measures estimate noise: accurate
@@ -903,61 +886,58 @@ run_query(
 	if (pool > 0 && pool < k)
 		pool = k;
 
-	uint32_t ncands = extract_candidates(qs, pool);
+	/*
+	 * Every scored row that the error bounds leave within the top-k
+	 * threshold goes to the store. That includes the rows of the top-k
+	 * itself, which is not known until the nearest of them are reranked.
+	 * The store works on the top-k's own buffer, so nothing is copied.
+	 */
+	uint32_t	 nscored;
+	VsTopKEntry *scored = vs_topk_survivors(&qs->topk, &nscored);
+
+	prism_stage_reset(&qs->batch_stage.base);
+	prism_source_put(&qs->source_stage, scored, nscored);
 
 	uint64_t t2 = prism_query_now_ns();
 
-	/* Rerank with exact distances if enabled and storage supports it */
-	if (can_rerank && ncands > 0)
-	{
-		qs->nresults = vs_storage_rerank(
-				ps,
-				qvec,
-				qs->index->dim,
-				qs->candidates,
-				ncands,
-				k,
-				collect_ties,
-				qs->result_order,
-				qs->result_dists);
-		/*
-		 * A rerank returns the survivors of its own threshold, which can
-		 * exceed k where candidates tie at the k-th distance. Under
-		 * keep_ties that run is the point: the caller breaks the tie on
-		 * a column the index cannot see, and can only order rows it is
-		 * given. Otherwise nothing above can use them, so clamp.
-		 */
-		if (!collect_ties && qs->nresults > k)
-			qs->nresults = k;
-	}
-	else
-	{
-		qs->nresults = ncands < k ? ncands : k;
-		for (uint32_t i = 0; i < qs->nresults; i++)
-		{
-			qs->result_order[i] = i;
-			qs->result_dists[i] = qs->candidates[i].distance;
-		}
-	}
+	/* Later reranks read the query, so it has to outlive the caller's. */
+	if (qvec != qs->query_buf)
+		memcpy(qs->query_buf, qvec, qs->index->dim * sizeof(float));
+	qs->query		  = qs->query_buf;
+	qs->k			  = k;
+	qs->nprobe		  = nprobe;
+	qs->rerank		  = can_rerank;
+	qs->keep_ties	  = collect_ties;
+	qs->rows_reranked = 0;
+	qs->rerank_ns	  = 0;
+
+	prism_rerank_begin(
+			&qs->rerank_stage,
+			can_rerank ? qs->index->posting_storage : NULL,
+			qs->query,
+			qs->index->dim);
+	/* A pool the user set bounds every refill, so only the automatic
+	 * one grows. */
+	prism_queue_begin(
+			&qs->queue_stage, pool, g_rerank_pool == 0, !qs->query_undefined);
+	qs->batch_stage.undefined = qs->query_undefined;
+
+	make_batch(qs);
+	qs->nresults = qs->batch_len;
 
 #ifndef NDEBUG
 	for (uint32_t i = 0; i < qs->nresults; i++)
-	{
-		uint64_t id_i = qs->candidates[qs->result_order[i]].id;
 		for (uint32_t j = i + 1; j < qs->nresults; j++)
-			if (id_i == qs->candidates[qs->result_order[j]].id)
+			if (qs->batch[i].id == qs->batch[j].id)
 				vs_warn(VS_EXTENSION_NAME ": duplicate result at positions "
 										  "%u and %u",
 						i,
 						j);
-	}
 #endif
 
-	if (qs->query_undefined)
-		for (uint32_t i = 0; i < qs->nresults; i++)
-			qs->result_dists[i] = NAN;
-
 	uint64_t t3 = prism_query_now_ns();
+
+	qs->rerank_ns = t3 - t2;
 
 	/* Routing-quality diagnostic: deepest probe rank contributing a final
 	 * top-k result. Low values (relative to nprobe) => over-probing; values
@@ -965,7 +945,7 @@ run_query(
 	uint32_t max_rank = 0;
 	for (uint32_t i = 0; i < qs->nresults; i++)
 	{
-		uint32_t r = qs->candidates[qs->result_order[i]].src;
+		uint32_t r = qs->batch[i].src;
 		if (r > max_rank)
 			max_rank = r;
 	}
@@ -994,27 +974,46 @@ prism_query_begin(
 		PrismQueryStats *stats)
 {
 	run_query(qs, query, k, nprobe, mode, rerank, keep_ties, stats);
-	qs->next_result = 0;
+}
+
+/*
+ * Carry the query on past a batch that has been returned in full.
+ *
+ * prism_query_next calls this when the executor wants another row and
+ * the batch has none left. It pulls the next batch through the chain.
+ * Returns false when the query has no rows left.
+ */
+static bool
+continue_past_batch(PrismQueryState *qs)
+{
+	uint64_t started = prism_query_now_ns();
+
+	make_batch(qs);
+	qs->rerank_ns += prism_query_now_ns() - started;
+	return qs->batch_len > 0;
 }
 
 bool
 prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 {
-	if (qs->next_result >= qs->nresults)
+	if (qs->batch_next == qs->batch_len && !continue_past_batch(qs))
 		return false;
 
-	uint32_t i = qs->next_result++;
+	const VsTopKEntry *next = &qs->batch[qs->batch_next++];
 
-	row->id		  = qs->candidates[qs->result_order[i]].id;
-	row->distance = qs->result_dists[i];
+	row->tid	  = prism_posting_decode_tid(next->id);
+	row->distance = next->distance;
 	return true;
 }
 
 void
 prism_query_end(PrismQueryState *qs)
 {
-	qs->nresults	= 0;
-	qs->next_result = 0;
+	prism_stage_reset(&qs->batch_stage.base);
+	qs->batch	   = NULL;
+	qs->batch_len  = 0;
+	qs->batch_next = 0;
+	qs->nresults   = 0;
 }
 
 uint32_t

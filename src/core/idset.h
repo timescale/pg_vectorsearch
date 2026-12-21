@@ -91,10 +91,24 @@ vs_idset_init(VsIdSet *set, uint32_t expected)
 			set, vs_alloc((size_t)nslots * sizeof(uint64_t)), nslots);
 }
 
-/*
- * Insert `id` if absent. Returns true when the id was newly added,
- * false when it was already a member.
- */
+/* Find a nonzero id or the slot where it belongs. */
+static inline uint32_t
+vs_idset_find_slot(const VsIdSet *set, uint64_t id)
+{
+	uint32_t slot = (uint32_t)((id * VS_HASH_GOLDEN_GAMMA) >> set->shift);
+	while (set->slots[slot] != 0 && set->slots[slot] != id)
+		slot = (slot + 1) & set->mask;
+	return slot;
+}
+
+static inline bool
+vs_idset_contains(const VsIdSet *set, uint64_t id)
+{
+	return id == 0 ? set->has_zero
+				   : set->slots[vs_idset_find_slot(set, id)] == id;
+}
+
+/* Return true if the id was newly added. */
 static inline bool
 vs_idset_test_add(VsIdSet *set, uint64_t id)
 {
@@ -106,9 +120,7 @@ vs_idset_test_add(VsIdSet *set, uint64_t id)
 		return true;
 	}
 
-	uint32_t slot = (uint32_t)((id * VS_HASH_GOLDEN_GAMMA) >> set->shift);
-	while (set->slots[slot] != 0 && set->slots[slot] != id)
-		slot = (slot + 1) & set->mask;
+	uint32_t slot = vs_idset_find_slot(set, id);
 	if (set->slots[slot] == id)
 		return false;
 	set->slots[slot] = id;

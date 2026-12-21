@@ -136,7 +136,10 @@ typedef struct PrismIndexBase
 	uint32_t			ncentroid_pages;
 	DistanceMetric		metric;
 	PrismCentroidFormat centroid_format;
-	int					fastscan; /* 0=off, 8=uint8, 16=uint16 hacc */
+	/* The build replicates rows into a second list. A hint for sizing,
+	 * since a scan deduplicates its candidates either way. */
+	bool  has_replicas;
+	int	  fastscan;				/* 0=off, 8=uint8, 16=uint16 hacc */
 	float centroid_error_scale; /* scales centroid pruning error (1=default) */
 	float centroid_beam_scale;	/* intermediate beam width / nprobe
 								   (0.25=default) */

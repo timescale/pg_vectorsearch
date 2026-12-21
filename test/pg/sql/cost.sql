@@ -126,6 +126,50 @@ SELECT (SELECT c FROM costs WHERE label = 'k1000_capped')
          < (SELECT c FROM costs WHERE label = 'k1000')
     AS query_limit_lowers_cost;
 
+-- A larger LIMIT cannot discount the first pool's heap reads, even
+-- when the automatic pool is wider than the first batch.
+SET enable_seqscan = off;
+SET prism.query_limit = 10;
+SET prism.rerank_pool = 0;
+SELECT cost_startup('SELECT id FROM cost_test ORDER BY v <-> qv() LIMIT 10')
+     = cost_startup('SELECT id FROM cost_test ORDER BY v <-> qv() LIMIT 500')
+    AS same_initial_pool_cost;
+
+-- Isolate the cost of reranking the next 490 rows after the Limit node
+-- has prorated the scan. A 32-dimensional distance costs four operators.
+-- EXPLAIN rounds each cost to two decimal places.
+SET prism.rerank_pool = 10;
+DO $$
+DECLARE
+    mode text;
+    p jsonb;
+    run_cost float8;
+    baseline float8;
+    per_fetch float8 := current_setting('cpu_tuple_cost')::float8
+                      + 4 * current_setting('cpu_operator_cost')::float8;
+BEGIN
+    FOREACH mode IN ARRAY ARRAY['off', 'on'] LOOP
+        PERFORM set_config('prism.rerank', mode, true);
+        EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM cost_test
+                 ORDER BY v <-> qv() LIMIT 500' INTO p;
+        p := p #> '{0,Plan}';
+        IF (p->>'Node Type' = 'Limit' AND
+            p #>> '{Plans,0,Node Type}' = 'Index Scan') IS NOT TRUE THEN
+            RAISE EXCEPTION 'expected Limit over Index Scan: %', p;
+        END IF;
+        run_cost := (p->>'Total Cost')::float8 - (p->>'Startup Cost')::float8;
+        IF mode = 'off' THEN
+            baseline := run_cost;
+        ELSIF abs(run_cost - baseline - 490 * per_fetch) > 0.02 THEN
+            RAISE EXCEPTION 'continuation cost: % vs expected %',
+                            run_cost - baseline, 490 * per_fetch;
+        END IF;
+    END LOOP;
+END $$;
+RESET prism.rerank_pool;
+RESET prism.query_limit;
+RESET enable_seqscan;
+
 SET prism.rerank_pool = 20;   SELECT record_cost('pool20');
 SET prism.rerank_pool = 2000; SELECT record_cost('pool2000');
 RESET prism.rerank_pool;

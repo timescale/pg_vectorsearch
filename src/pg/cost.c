@@ -65,7 +65,9 @@ typedef struct CostInputs
 	 * nprobe are then scanned. Equal to nprobe with exact centroid pages,
 	 * larger when compressed ones make probe expansion worthwhile.
 	 */
-	uint32_t k_eff; /* rows it will elect */
+	uint32_t k_eff;			/* first batch */
+	double	 path_fraction; /* fraction the planner expects to read */
+	double	 path_rows;		/* heap fetches before filtering, full path */
 	double	 beam;
 	/*
 	 * Candidates the beam search keeps at each level -- not the tree's
@@ -117,7 +119,7 @@ typedef struct CostInputs
  * unbounded.
  */
 static uint32_t
-row_target(PlannerInfo *root, double heap_rows)
+row_target(PlannerInfo *root, double path_rows)
 {
 	double rows = -1.0;
 
@@ -126,7 +128,7 @@ row_target(PlannerInfo *root, double heap_rows)
 	else if (root->tuple_fraction >= 1.0 && isfinite(root->tuple_fraction))
 		rows = root->tuple_fraction;
 	else if (root->tuple_fraction > 0.0)
-		rows = root->tuple_fraction * heap_rows;
+		rows = root->tuple_fraction * path_rows;
 
 	if (rows < 1.0)
 		return 0;
@@ -314,7 +316,8 @@ gather_cost_inputs(
 	 * LIMIT still produces a usable search, and a work_mem-derived cap. With
 	 * no LIMIT to size from it uses the row count instead.
 	 */
-	uint32_t k = prism_scan_inflate_for_filter(row_target(root, N), sel);
+	uint32_t target = row_target(root, path->path.rows);
+	uint32_t k		= prism_scan_inflate_for_filter(target, sel);
 
 	in->k_eff = prism_scan_resolve_top_k(k, N);
 
@@ -429,10 +432,15 @@ gather_cost_inputs(
 	in->loop_count = loop_count > 1.0 ? loop_count : 1.0;
 
 	/*
-	 * The scan emits k_eff rows; the core applies the qual to them and
-	 * arrives at roughly k output rows, charging heap fetches for k_eff.
+	 * PostgreSQL prorates run costs by the fraction of the IndexPath it
+	 * reads. Price the full path, including rows discarded by filters.
+	 * The requested fraction can fetch at most the probed lists' entries.
 	 */
-	*selectivity = Min(1.0, (double)in->k_eff / N);
+	in->path_fraction = target > 0 && target < path->path.rows
+							  ? target / path->path.rows
+							  : 1.0;
+	in->path_rows	  = Min(N, in->scanned_pl_entries / in->path_fraction);
+	*selectivity	  = Min(1.0, in->path_rows / Max(1.0, baserel->tuples));
 }
 
 /*
@@ -623,8 +631,8 @@ search_page_cost(const CostInputs *in, PlannerInfo *root, IndexOptInfo *info)
  * The pool has three modes. Reranking off costs nothing. A capped pool
  * uses the estimator's own number. An uncapped pool reranks every survivor
  * of the error-bound gate, and prism_query_rerank_pool_estimate reports that
- * as 0 -- the value the extract step reads as "keep them all", so it must
- * not be taken at face value: here 0 is the widest pool there is. It is
+ * as 0, so it must not be taken at face value: here 0 is the widest pool
+ * there is. It is
  * charged at every entry the scan scores, an over-estimate, for a setting
  * asking for the slowest and most accurate scan.
  *
@@ -645,8 +653,10 @@ rerank_cost(
 		const CostInputs *in,
 		PlannerInfo		 *root,
 		RelOptInfo		 *baserel,
-		IndexOptInfo	 *info)
+		IndexOptInfo	 *info,
+		double			 *continuation_cost)
 {
+	*continuation_cost = 0;
 	if (!prism_rerank)
 		return 0.0;
 
@@ -669,12 +679,14 @@ rerank_cost(
 	 * nothing above the scan knows the pool exists.
 	 */
 	double cpu = pool * per_fetch;
+	/* Credit the entire startup pool after PostgreSQL prorates the cost. */
+	*continuation_cost = Max(0.0, in->path_rows - pool / in->path_fraction) *
+						 per_fetch;
 
 	/*
-	 * An index AM does not charge for reaching parent-table rows --
-	 * cost_index does that from the selectivity reported here, covering
-	 * k_eff tuples. But the pool is wider than k_eff, and those extra reads
-	 * are invisible from outside, so they are what this term charges.
+	 * cost_index prices heap reads for returned rows. Only the first k
+	 * of them offset startup I/O. A larger LIMIT cannot reduce the work
+	 * needed to return the first row.
 	 *
 	 * The subtraction has to happen in pages, not candidates:
 	 * Mackert-Lohman saturates at the heap's size, so on a small heap the
@@ -691,7 +703,7 @@ rerank_cost(
 	double pool_pages = pages_fetched_per_scan(
 			pool, baserel->pages, (double)info->pages, in->loop_count, root);
 	double charged_pages = pages_fetched_per_scan(
-			(double)in->k_eff,
+			in->k_eff,
 			baserel->pages,
 			(double)info->pages,
 			in->loop_count,
@@ -725,14 +737,15 @@ prism_cost_estimate(
 
 	gather_cost_inputs(root, path, loop_count, &in, &sel);
 
-	double per_scan_cost = PRISM_COST_SCAN_SETUP + centroid_descent_cost(&in) +
-						   posting_cpu_cost(&in) +
-						   search_page_cost(&in, root, info) +
-						   rerank_cost(&in, root, baserel, info);
+	double continuation_cost;
+	double per_scan_cost =
+			PRISM_COST_SCAN_SETUP + centroid_descent_cost(&in) +
+			posting_cpu_cost(&in) + search_page_cost(&in, root, info) +
+			rerank_cost(&in, root, baserel, info, &continuation_cost);
 
 	/*
-	 * All of it is startup work: the scan elects its whole top-k before it
-	 * can return the first tuple, so a LIMIT must not discount it.
+	 * The scan elects its whole top-k before it can return the first
+	 * tuple. Only continuation and per-row costs scale with a LIMIT.
 	 *
 	 * The figure is for one scan. cost_nestloop applies loop_count itself,
 	 * so multiplying here too would charge the square of the outer row
@@ -747,7 +760,8 @@ prism_cost_estimate(
 	 * specifies.
 	 */
 	*startup_cost = per_scan_cost;
-	*total_cost	  = *startup_cost + (double)in.k_eff * cpu_index_tuple_cost;
+	*total_cost	  = *startup_cost + continuation_cost +
+				  in.path_rows * cpu_index_tuple_cost;
 
 	*selectivity = sel;
 

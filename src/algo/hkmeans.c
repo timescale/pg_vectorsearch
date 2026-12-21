@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "algo/distance.h"
+#include "algo/distance_sort.h"
 #include "algo/hkmeans.h"
 #include "core/memory.h"
 
@@ -537,26 +538,6 @@ topk_insert(
 	}
 }
 
-/* Insertion sort by ascending distance (n is small, <= VS_HK_MAX_TOPK). */
-static inline void
-topk_sort(uint32_t *ids, Distance *dists, uint32_t n)
-{
-	for (uint32_t i = 1; i < n; i++)
-	{
-		Distance d	= dists[i];
-		uint32_t id = ids[i];
-		uint32_t j	= i;
-		while (j > 0 && dists[j - 1] > d)
-		{
-			dists[j] = dists[j - 1];
-			ids[j]	 = ids[j - 1];
-			j--;
-		}
-		dists[j] = d;
-		ids[j]	 = id;
-	}
-}
-
 uint32_t
 vs_hkmeans_assign_topk(
 		const HKMeansResult *tree,
@@ -636,7 +617,7 @@ vs_hkmeans_assign_topk(
 	if (res_n == 0)
 		return 0;
 
-	topk_sort(res_id, res_d, res_n);
+	vs_distance_insertion_sort(res_d, res_id, res_n);
 	for (uint32_t i = 0; i < res_n; i++)
 	{
 		out_leaves[i] = res_id[i];

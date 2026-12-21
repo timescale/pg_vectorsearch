@@ -211,6 +211,48 @@ void vs_topk_extract_sorted(
 		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out);
 
 /*
+ * How many of the nearest entries to look at for each distinct id wanted.
+ * An id is stored at most twice, once for its own list and once as a
+ * SOAR replica, so two per id always hold enough and three leaves margin.
+ */
+#define VS_TOPK_ENTRIES_PER_ID 3
+
+/*
+ * Keep rows whose lower bound is within the final threshold. Return the
+ * compacted buffer and set *count_out to its new row count. The caller
+ * may reorder the returned rows. They stay valid until the collection is
+ * reset or cleaned up, and nothing may be inserted in between.
+ */
+VsTopKEntry *vs_topk_survivors(VsTopK *topk, uint32_t *count_out);
+
+/*
+ * Sort the `want` nearest of entries[0, n) to the front, nearest first and
+ * equal distances by id. The others follow in no order. Of the entries
+ * tied at the cut, those with the smallest ids make it to the front.
+ * Returns how many were sorted, which is n when there are fewer than
+ * `want`.
+ */
+uint32_t
+vs_topk_entries_sort_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want);
+
+/*
+ * Move the `want` nearest of n entries to the front. Neither part is
+ * put in order, and which of the entries tied at the cut make it to
+ * the front is not defined.
+ */
+void vs_topk_entries_select_nearest(
+		VsTopKEntry *entries, uint32_t n, uint32_t want);
+
+/*
+ * Like vs_topk_entries_select_nearest, but of the entries tied at the
+ * cut, those with the smallest ids make it to the front. The rest of the
+ * tied run follows them in id order, so a caller that takes the entries
+ * in turn sees them by distance and then id.
+ */
+void vs_topk_entries_select_nearest_by_id(
+		VsTopKEntry *entries, uint32_t n, uint32_t want);
+
+/*
  * Rows to return from a distance-sorted result when the caller breaks
  * ties on something this collection cannot see: `keep`, extended
  * through the run of entries sharing the keep-th distance.
