@@ -200,7 +200,7 @@ Take effect per session or per query.
 | `prism.centroid_beam_scale` | `0.5` | Higher = slightly higher recall, slower queries. | Routing beam width as a fraction of nprobe (with a floor of 80 candidates, never more than nprobe). | Raise toward 1.0 to chase the last recall fraction at high nprobe. |
 | `prism.centroid_error_scale` | `0` | Above 0: much slower routing for negligible recall. | Widens the routing beam by the RaBitQ error margin. | Rarely. Above 0, routing gets much slower for negligible recall. |
 | `prism.probe_expand` | `2.0` | Slightly higher recall for a little routing work. | Routes extra leaf candidates and re-ranks probe order by exact centroid distance, fixing compressed-routing noise. Gains saturate at 2.0; capped internally. | Rarely. The default is already where the gains saturate. |
-| `prism.recent_buffers` | `on` | Warm-query speed; small per-backend memory. | Backend-local buffer-id cache that skips the shared buffer-mapping lookup on warm re-pins. | Rarely. Off only to measure the cache. |
+| `prism.recent_buffers` | `on` | Warm-query speed; small per-backend memory. | Backend-local buffer-id cache that skips the shared buffer-mapping lookup on warm re-pins. Queries only; inserts read without it. | Rarely. Off only to measure the cache. |
 | `prism.distance_mode` | `default` | Accuracy vs speed of distance estimates. | Per-session override of the index's `distance_mode`. | Rarely. Same caveat as the index `distance_mode`. |
 
 ### Build-time GUCs
