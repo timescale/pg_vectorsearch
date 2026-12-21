@@ -111,6 +111,11 @@ LIMIT 5;
 Use `vec16` instead of `vec32` to halve the space vectors take in the
 table, with the matching `vec16_*` [operator classes](#operator-classes).
 
+When a filter removes too many neighbors, PRISM can [continue past the
+top-k](docs/tuning.md#rows-past-the-top-k) using candidates it already
+scored. It skips late candidates nearer than the last result to preserve
+distance order. A selective filter can still return fewer rows than requested.
+
 ### Existing pgvector tables
 
 If you already have a table with pgvector's `vector` or `halfvec`

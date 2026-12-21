@@ -223,7 +223,7 @@ prism_query_ctx_begin(
 	/* What a query allocates for itself is released by the next one. */
 	vs_memctx_reset(ctx->arena);
 	VsMemCtx old = vs_memctx_switch(ctx->arena);
-	/* No ties, so that a caller gets at most the k rows it asked for. */
+	/* The caller pulls rows individually, including rows past k. */
 	PrismQueryStats stats = {0};
 	prism_query_begin(
 			&ctx->search, query, k, nprobe, mode, rerank, false, &stats);
@@ -240,7 +240,7 @@ prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id)
 	if (!prism_query_next(&ctx->search, &row))
 		return false;
 
-	*result_id = prism_posting_decode_vector_id(row.id);
+	*result_id = prism_posting_get_vector_id(&row.tid);
 	return true;
 }
 
@@ -262,6 +262,8 @@ exec_paged(
 {
 	uint32_t nresults = 0;
 
+	if (k > ctx->max_k)
+		k = ctx->max_k;
 	if (!prism_query_ctx_begin(ctx, query, k, nprobe, mode, rerank))
 		return 0;
 	while (nresults < k && prism_query_ctx_next(ctx, &result_ids[nresults]))

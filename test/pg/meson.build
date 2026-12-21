@@ -43,6 +43,7 @@ else
       'cost',
       'query_settings',
       'tie_break',
+      'scan_continue',
       'scan_stats',
       'empty_table',
       'zero_vec32s',

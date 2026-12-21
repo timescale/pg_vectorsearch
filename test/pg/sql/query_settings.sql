@@ -277,14 +277,16 @@ SELECT count(*) AS rows_no_limit FROM (
 
 -- An explicit prism.query_limit is the sizing when there is no LIMIT to take
 -- one from -- a request for that many candidates, not merely a floor under
--- the automatic sizing. Both values are far below the 500 the automatic
--- sizing reaches, so one that failed to take effect would show as 500.
+-- the automatic sizing. The scan returns at least that many rows and then
+-- the others it scored on the way, which are few next to the 500 that the
+-- automatic sizing reaches. A setting that failed to take effect would
+-- show as 500.
 SET prism.query_limit = 10;
-SELECT count(*) AS rows_no_limit_ql_10 FROM (
+SELECT count(*) BETWEEN 10 AND 100 AS rows_no_limit_ql_10 FROM (
     SELECT id FROM query_settings_test
     ORDER BY v <-> (SELECT v FROM query_settings_test WHERE id = 42)) t;
 SET prism.query_limit = 25;
-SELECT count(*) AS rows_no_limit_ql_25 FROM (
+SELECT count(*) BETWEEN 25 AND 100 AS rows_no_limit_ql_25 FROM (
     SELECT id FROM query_settings_test
     ORDER BY v <-> (SELECT v FROM query_settings_test WHERE id = 42)) t;
 RESET prism.query_limit;
@@ -321,7 +323,7 @@ SELECT query_settings_top_k($q$
 -- inflating the sizing well past what a small work_mem affords and well
 -- under what a large one does, so the clamp binds below and lifts above.
 -- A row of top-k costs the sum of everything sized to k -- dominated by
--- the PRISM_QUERY_CAND_PER_K extraction slots, not the heap entry itself --
+-- the scored and reranked rows the scan holds, not the heap entry itself --
 -- so 64kB affords far fewer rows than the heap entry alone would suggest.
 -- The exact count follows the layout of the top-k entry, which is smaller
 -- on a 32-bit target, so it is asserted as a band around the per-row cost
@@ -330,7 +332,7 @@ SET work_mem = '64kB';
 SELECT query_settings_top_k($q$
     SELECT id FROM query_settings_test WHERE grp = 3 AND id < 20
     ORDER BY v <-> (SELECT v FROM query_settings_test WHERE id = 42)
-    LIMIT 20$q$) BETWEEN 100 AND 140 AS top_k_clamped_by_work_mem;
+    LIMIT 20$q$) BETWEEN 60 AND 90 AS top_k_clamped_by_work_mem;
 
 -- Raising work_mem lifts the clamp: the same query gets its full sizing.
 -- This is the answer to a filtered query returning too few rows.

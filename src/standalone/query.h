@@ -58,8 +58,8 @@ uint32_t prism_query_exec(
 		uint32_t	  *result_ids);
 
 /*
- * The same query, one row at a time. Begin starts it, next fetches rows
- * nearest first until it returns false, and end finishes it.
+ * Begin sizes the first batch to min(k, max_k). Next returns rows nearest
+ * first and can continue beyond that batch. End stops the query.
  *
  * Begin returns false if the index has no paged posting lists, which is
  * the only format a query can be pulled from row by row.

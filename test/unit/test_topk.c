@@ -433,6 +433,15 @@ TEST(topk_filters_stale_candidates)
 			has_2 = true;
 	}
 	ASSERT_FALSE(has_2, "id=2 (lb=2 >= threshold=1) should be filtered");
+	ASSERT_EQ(
+			3, topk.cand_count, "sorted extraction leaves the buffer intact");
+
+	VsTopKEntry *rows = vs_topk_survivors(&topk, &count);
+	ASSERT_TRUE(rows == topk.candidates, "survivors reuse the buffer");
+	ASSERT_EQ(2, count, "keep the row on the threshold");
+	ASSERT_EQ(count, topk.cand_count, "the buffer holds only survivors");
+	ASSERT_EQ(1, rows[0].id, "first survivor stays in place");
+	ASSERT_EQ(3, rows[1].id, "last survivor replaces the stale row");
 	vs_topk_cleanup(&topk);
 }
 
@@ -947,4 +956,145 @@ TEST(topk_extract_grows_dedup_set_once)
 	ASSERT_EQ(allocated[1], allocated[3], "the same size does not grow it");
 
 	vs_topk_cleanup(&topk);
+}
+
+/*
+ * Selecting the nearest of many entries, which takes the sampled pivot.
+ * `distinct` is how many different distances the entries have, so a
+ * small number makes long runs of equal distances.
+ */
+static void
+select_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
+{
+	enum
+	{
+		N = 5000
+	};
+
+	VsTopKEntry *entries = vs_alloc(N * sizeof(VsTopKEntry));
+	uint32_t	 state	 = 12345;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		state	   = state * 1664525u + 1013904223u;
+		entries[i] = (VsTopKEntry){
+				.id		  = i + 1,
+				.distance = (Distance)((state >> 8) % distinct),
+		};
+	}
+
+	vs_topk_entries_select_nearest(entries, N, want);
+
+	Distance farthest_front = -INFINITY;
+	Distance nearest_back	= INFINITY;
+	uint64_t id_sum			= 0;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		Distance d = entries[i].distance;
+
+		if (i < want && d > farthest_front)
+			farthest_front = d;
+		if (i >= want && d < nearest_back)
+			nearest_back = d;
+		id_sum += entries[i].id;
+	}
+	ASSERT_TRUE(
+			farthest_front <= nearest_back,
+			"the front holds the nearest entries");
+	ASSERT_EQ((uint64_t)N * (N + 1) / 2, id_sum, "no entry lost or doubled");
+
+	vs_free(entries);
+}
+
+TEST(topk_select_nearest_of_many)
+{
+	select_nearest_of_many(result, 1, 1000000);
+	select_nearest_of_many(result, 600, 1000000);
+	select_nearest_of_many(result, 2500, 1000000);
+	select_nearest_of_many(result, 4400, 1000000);
+	select_nearest_of_many(result, 4999, 1000000);
+}
+
+TEST(topk_select_nearest_with_equal_distances)
+{
+	select_nearest_of_many(result, 600, 7);
+	select_nearest_of_many(result, 2500, 2);
+	select_nearest_of_many(result, 4400, 1);
+}
+
+/*
+ * Sorting the nearest of entries that tie at the cut. Ids are scattered
+ * over the array, so the front must match a full sort by distance and
+ * then id, and not merely hold entries at the right distances.
+ */
+static int
+cmp_entries_by_distance_then_id(const void *a, const void *b)
+{
+	const VsTopKEntry *ea = (const VsTopKEntry *)a;
+	const VsTopKEntry *eb = (const VsTopKEntry *)b;
+
+	if (ea->distance != eb->distance)
+		return ea->distance < eb->distance ? -1 : 1;
+	return (ea->id > eb->id) - (ea->id < eb->id);
+}
+
+static void
+sort_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
+{
+	enum
+	{
+		N = 5000
+	};
+
+	VsTopKEntry *entries  = vs_alloc(N * sizeof(VsTopKEntry));
+	VsTopKEntry *expected = vs_alloc(N * sizeof(VsTopKEntry));
+	uint32_t	 state	  = 12345;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		state	   = state * 1664525u + 1013904223u;
+		entries[i] = (VsTopKEntry){
+				.id		  = (i * 2503u) % N + 1,
+				.distance = (Distance)((state >> 8) % distinct),
+		};
+	}
+	memcpy(expected, entries, N * sizeof(VsTopKEntry));
+	qsort(expected, N, sizeof(VsTopKEntry), cmp_entries_by_distance_then_id);
+
+	uint32_t nsorted = vs_topk_entries_sort_nearest(entries, N, want);
+	uint32_t nwrong	 = 0;
+	uint64_t id_sum	 = 0;
+	uint32_t nexpect = want < N ? want : N;
+
+	for (uint32_t i = 0; i < nsorted && i < nexpect; i++)
+		if (entries[i].id != expected[i].id ||
+			entries[i].distance != expected[i].distance)
+			nwrong++;
+	for (uint32_t i = 0; i < N; i++)
+		id_sum += entries[i].id;
+
+	ASSERT_EQ(nexpect, nsorted, "sorts as many as wanted");
+	ASSERT_EQ(0, nwrong, "the front is the nearest, ties by id");
+	ASSERT_EQ((uint64_t)N * (N + 1) / 2, id_sum, "no entry lost or doubled");
+
+	vs_free(expected);
+	vs_free(entries);
+}
+
+TEST(topk_sort_nearest_settles_cut_ties_by_id)
+{
+	sort_nearest_of_many(result, 600, 7);
+	sort_nearest_of_many(result, 2500, 2);
+	sort_nearest_of_many(result, 4400, 1);
+	sort_nearest_of_many(result, 1, 3);
+	sort_nearest_of_many(result, 4999, 3);
+}
+
+TEST(topk_sort_nearest_without_ties)
+{
+	sort_nearest_of_many(result, 600, 1000000);
+	sort_nearest_of_many(result, 5000, 1000000);
+	sort_nearest_of_many(result, 6000, 7);
+	sort_nearest_of_many(result, 0, 7);
 }

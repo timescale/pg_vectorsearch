@@ -23,12 +23,31 @@
 #include <string.h>
 
 #include "algo/distance.h"
+#include "algo/distance_sort.h"
 #include "core/memory.h"
 #include "core/platform.h"
 #include "test_config.h"
 #include "vs_test.h"
 
 TEST_GROUP(Distance);
+
+TEST(distance_insertion_sort)
+{
+	Distance	   dists[]		  = {2, -1, 2, -3, 0};
+	Distance	   sample[]		  = {2, -1, 2, -3, 0};
+	uint32_t	   ids[]		  = {7, 5, 3, 9, 1};
+	const Distance expected[]	  = {-3, -1, 0, 2, 2};
+	const uint32_t expected_ids[] = {9, 5, 1, 7, 3};
+
+	vs_distance_insertion_sort(dists, ids, 5);
+	vs_distance_insertion_sort(sample, NULL, 5);
+	for (uint32_t i = 0; i < 5; i++)
+	{
+		ASSERT_EQ(expected[i], dists[i], "distances in ascending order");
+		ASSERT_EQ(expected[i], sample[i], "same order without ids");
+		ASSERT_EQ(expected_ids[i], ids[i], "equal distances keep input order");
+	}
+}
 
 /*
  * Helper to re-initialize distance system with specific SIMD override.

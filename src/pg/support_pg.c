@@ -424,7 +424,7 @@ _PG_init(void)
 
 	DefineCustomIntVariable(
 			VS_GUC_PREFIX ".rerank_pool",
-			"Max candidates to exact-rerank per query (0 = automatic, "
+			"Max candidates per rerank (0 = automatic, "
 			"-1 = unlimited).",
 			"Rerank only the most promising candidates by approximate "
 			"distance, bounding the exact-distance heap fetches. 0 (the "
@@ -432,16 +432,17 @@ _PG_init(void)
 			"the candidate buffer when noisy distance estimates flood "
 			"it; -1 reranks every threshold survivor; positive values "
 			"set an absolute cap. The effective cap is never below the "
-			"query's k, so results are never truncated. Every candidate "
+			"query's k. Every candidate "
 			"in the pool costs one random heap fetch, so this is the "
 			"first setting to lower where the heap does not fit in "
-			"memory. It also bounds how far a tie-breaker reaches: "
-			"ORDER BY distance, id can only order rows the scan emits, "
-			"and a run of equally distant rows longer than the pool is "
-			"cut, so lowering this trades tie-breaking for fewer heap "
-			"fetches. It does not bound what the scan buffers to find "
-			"that run, which grows with the number of tied rows and is "
-			"not covered by work_mem.",
+			"memory. A scan that is asked for more rows than its top-k "
+			"reranks further candidates in later batches, so the cap "
+			"applies to each rerank. Late candidates nearer than the "
+			"last result are skipped to preserve distance order. It "
+			"does not bound what the scan buffers to find a run of "
+			"equally distant rows for ORDER BY distance, id, which "
+			"grows with the number of tied rows and is not covered by "
+			"work_mem.",
 			&prism_rerank_pool,
 			0,
 			-1,

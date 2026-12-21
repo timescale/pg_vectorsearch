@@ -51,4 +51,37 @@ vs_memctx_delete_ptr(VsMemCtx *ctx)
 			vs_memctx_create(CurrentMemoryContext, #name)
 #endif
 
+/*
+ * Make room for `need` elements in a growing array and return it, which
+ * may be a new address. The contents are kept. The array at least doubles
+ * when it grows, so adding elements one at a time stays cheap. Its memory
+ * belongs to memctx.
+ */
+static inline void *
+vs_array_reserve(
+		VsMemCtx  memctx,
+		void	 *items,
+		uint32_t *capacity,
+		uint32_t  need,
+		size_t	  elem_size)
+{
+	if (need <= *capacity)
+		return items;
+
+	uint32_t grown = *capacity * 2;
+
+	if (grown < need)
+		grown = need;
+
+	/* A reallocation in standalone takes from the current context. */
+	VsMemCtx caller_ctx = vs_memctx_switch(memctx);
+
+	items = items == NULL ? vs_alloc((size_t)grown * elem_size)
+						  : vs_realloc(items, (size_t)grown * elem_size);
+	vs_memctx_switch(caller_ctx);
+
+	*capacity = grown;
+	return items;
+}
+
 #endif /* VS_MEMORY_H */

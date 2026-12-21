@@ -200,7 +200,18 @@ const PrismScanStats *
 prism_scan_get_stats(IndexScanDesc scan)
 {
 	PrismScanState *ss = (PrismScanState *)scan->opaque;
-	return ss ? &ss->stats : NULL;
+
+	if (ss == NULL)
+		return NULL;
+
+	/* A scan pulled past its top-k has reranked more since the search. */
+	if (ss->qstate_ready)
+	{
+		ss->stats.rerank_candidates = (uint32_t)ss->qstate.rows_reranked;
+		ss->stats.rerank_ns			= ss->qstate.rerank_ns;
+		ss->stats.storage_reads		= ss->storage.read_count;
+	}
+	return &ss->stats;
 }
 
 /* ----------------------------------------------------------------
@@ -328,31 +339,37 @@ prism_rescan(
 	ss->scan_bound = prism_scan_bound(scan, &ss->keep_ties);
 }
 
+/* Reranked rows held per row of top-k, for pricing (see below) */
+#define PRISM_RERANKED_PER_K 8
+
 /*
  * Bytes the scan commits per row its top-k can return.
  *
  * Every allocation that scales with k, and none scale with the vector
- * dimension. Sizing this from anything less makes the work_mem ceiling
- * below a fiction: the extraction buffer alone is PRISM_QUERY_CAND_PER_K
- * entries per row, which dominates the rest by an order of magnitude.
+ * dimension. The scored rows a scan holds dominate, at an expected
+ * PRISM_QUERY_CAND_PER_K of them for each row of k.
  *
- *   vs_topk_init         one upper bound and one id per row, plus a
- *                         candidate array of two entries per row
- *   prism_query_state_init  PRISM_QUERY_CAND_PER_K candidates per row and an
- *                         index and a distance for each of them
+ *   vs_topk_init       one upper bound and one id per row, and the
+ *                      scored rows, which the candidate store works on
+ *                      in place
+ *   prism_query_next   the reranked rows, which are about a rerank pool
+ *                      of entries, and the store's set of the ids it has
+ *                      given out, at up to four slots for each of those.
+ *                      The pool is 3 * nprobe^0.15 rows per row of k,
+ *                      which PRISM_RERANKED_PER_K covers up to an nprobe
+ *                      of several hundred. One more entry is the row in
+ *                      the batch.
  *
- * Keep in step with those two. PRISM_QUERY_CAND_PER_K is the same constant
- * the allocator uses.
- *
- * This prices the state as initialized. extract_candidates doubles the
- * extraction arrays if a query admits more candidates than the sizing
- * allowed for, so a scan can exceed this budget; work_mem bounds what the
- * scan asks for, not the high-water mark of a pathological query.
+ * This prices the state a query is expected to reach. A query whose
+ * error bounds let more rows through holds more. The store switches to
+ * in-place deduplication once it reaches PRISM_STORE_MAX_GIVEN ids.
+ * work_mem bounds what the scan asks for, not the high-water mark of
+ * such a query.
  */
-#define PRISM_TOP_K_BYTES_PER_ROW                                    \
-	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(VsTopKEntry) + \
-	 PRISM_QUERY_CAND_PER_K *                                        \
-			 (sizeof(VsTopKEntry) + sizeof(uint32_t) + sizeof(Distance)))
+#define PRISM_TOP_K_BYTES_PER_ROW                                \
+	(sizeof(Distance) + sizeof(uint64_t) + sizeof(VsTopKEntry) + \
+	 PRISM_QUERY_CAND_PER_K * sizeof(VsTopKEntry) +              \
+	 PRISM_RERANKED_PER_K * (sizeof(VsTopKEntry) + 4 * sizeof(uint64_t)))
 
 /*
  * Rows the top-k may be sized to, from work_mem.
@@ -388,12 +405,8 @@ max_top_k_for_work_mem(void)
  * distance order, so the scan is sized for as many as it could possibly
  * return: what work_mem affords, or the relation's estimated row count if
  * that is smaller -- an ordered scan cannot return more rows than exist.
- * Sizing for a fixed handful instead would silently answer a complete
- * ordered scan with a fraction of it.
- *
- * prism.query_limit then lowers the result if it is set below it, and
- * work_mem bounds it in every case, so a query asking for more rows than
- * the backend may hold returns as many as it can.
+ * Both prism.query_limit and work_mem can lower the first batch size.
+ * The executor can continue pulling rows after that batch.
  *
  * The built-in default is the floor. It keeps a little slack under a small
  * LIMIT for rows the executor's heap fetch discards (deleted but not yet
@@ -442,8 +455,7 @@ prism_scan_resolve_top_k(uint32_t scan_bound, double heap_rows)
 
 /*
  * Allocate (or resize) the shared query state for a top-k of at least k.
- * prism_query_begin clamps k to the allocated max_k, so undersizing here
- * is what silently truncates results.
+ * prism_query_begin clamps the first batch size to the allocated max_k.
  *
  * A resize discards the previous state rather than adding to it. Every
  * buffer in it is sized to max_k, and a rescan can resize -- a correlated
@@ -553,8 +565,8 @@ execute_search(IndexScanDesc scan)
 	ss->stats.posting_pages_read	  = qstats.posting_pages_read;
 	ss->stats.posting_pages_skipped	  = qstats.posting_pages_skipped;
 	ss->stats.posting_entries_scanned = qstats.posting_entries_scanned;
-	ss->stats.rerank_candidates		  = ss->qstate.ncandidates;
-	ss->stats.rerank_results		  = ss->qstate.nresults;
+	ss->stats.rerank_candidates		  = (uint32_t)ss->qstate.rows_reranked;
+	ss->stats.rerank_results		  = 0;
 	ss->stats.storage_reads			  = ss->storage.read_count;
 	ss->stats.top_k					  = k;
 	ss->stats.centroid_ns			  = qstats.centroid_ns;
@@ -600,26 +612,33 @@ prism_gettuple(IndexScanDesc scan, ScanDirection direction)
 
 	(void)direction;
 
+	if (scan->numberOfOrderBys == 0)
+		return false;
+
 	if (ss->first)
 	{
 		ss->first = false;
-
-		if (scan->numberOfOrderBys == 0)
-			return false;
-
 		execute_search(scan);
 	}
 
 	PrismQueryRow row;
+	uint64_t	  before = ss->qstate.rerank_ns;
+	bool		  found	 = prism_query_next(&ss->qstate, &row);
 
-	if (!prism_query_next(&ss->qstate, &row))
+	if (ss->qstate.rerank_ns != before)
+		g_phase_rerank_ns += ss->qstate.rerank_ns - before;
+	if (!found)
 		return false;
 
-	scan->xs_heaptid = prism_posting_decode_tid(row.id);
+	ss->stats.rerank_results++;
+	scan->xs_heaptid = row.tid;
 
 	/* prism never returns a lossy match: the heap tuple always satisfies
 	 * the original qual, so no recheck is ever needed. */
-	scan->xs_recheck		 = false;
+	scan->xs_recheck = false;
+
+	/* The executor relies on ordering across batch boundaries, including
+	 * when a Unique node groups adjacent rows at the same distance. */
 	scan->xs_recheckorderby	 = false;
 	scan->xs_orderbyvals[0]	 = Float8GetDatum((double)row.distance);
 	scan->xs_orderbynulls[0] = ss->null_query;
