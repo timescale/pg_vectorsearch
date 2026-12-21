@@ -2,23 +2,23 @@
  * Copyright (c) 2026 Tiger Data, Inc.
  * Licensed under the PostgreSQL License. See LICENSE for details.
  *
- * scan_nodes.c - The stages that get rows to the executor
+ * scan_stages.c - The stages that get rows to the executor
  */
 
 #include <math.h>
 #include <string.h>
 
-#include "index/scan_nodes.h"
+#include "index/scan_stages.h"
 
 /* Fewest and most rows a refill past the first takes from below */
 #define PRISM_REFILL_MIN_ROWS 64
 #define PRISM_REFILL_MAX_ROWS 4096
 
 void
-prism_node_reset(PrismNode *node)
+prism_stage_reset(PrismStage *stage)
 {
-	for (; node != NULL; node = node->child)
-		node->ops->reset(node);
+	for (; stage != NULL; stage = stage->child)
+		stage->ops->reset(stage);
 }
 
 /* ----------------------------------------------------------------
@@ -26,9 +26,9 @@ prism_node_reset(PrismNode *node)
  * ---------------------------------------------------------------- */
 
 static const VsTopKEntry *
-source_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
+source_take(PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	PrismSource		  *source = (PrismSource *)node;
+	PrismSource		  *source = (PrismSource *)stage;
 	const VsTopKEntry *rows =
 			prism_candidate_store_take_unique(source->tier, n, flags, ntaken);
 
@@ -37,15 +37,15 @@ source_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
 }
 
 static void
-source_reset(PrismNode *node)
+source_reset(PrismStage *stage)
 {
-	PrismSource *source = (PrismSource *)node;
+	PrismSource *source = (PrismSource *)stage;
 
 	prism_candidate_store_reset(source->tier);
 	source->rows_given = 0;
 }
 
-static const PrismNodeOps source_ops = {
+static const PrismStageOps source_ops = {
 		.take  = source_take,
 		.reset = source_reset,
 };
@@ -71,17 +71,17 @@ prism_source_put(PrismSource *source, VsTopKEntry *rows, uint32_t nrows)
  * ---------------------------------------------------------------- */
 
 static const VsTopKEntry *
-rerank_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
+rerank_take(PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	PrismRerank *rerank = (PrismRerank *)node;
+	PrismRerank *rerank = (PrismRerank *)stage;
 	uint32_t	 nrows;
 
 	(void)flags;
 
 	/* Rows that pass through keep the order they are needed in. Rows that
 	 * are reranked are ordered again by the queue. */
-	const VsTopKEntry *rows = prism_node_take(
-			node->child,
+	const VsTopKEntry *rows = prism_stage_take(
+			stage->child,
 			n,
 			rerank->storage != NULL ? 0 : PRISM_TAKE_SORTED,
 			&nrows);
@@ -116,15 +116,15 @@ rerank_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
 }
 
 static void
-rerank_reset(PrismNode *node)
+rerank_reset(PrismStage *stage)
 {
-	PrismRerank *rerank = (PrismRerank *)node;
+	PrismRerank *rerank = (PrismRerank *)stage;
 
 	rerank->storage = NULL;
 	rerank->query	= NULL;
 }
 
-static const PrismNodeOps rerank_ops = {
+static const PrismStageOps rerank_ops = {
 		.take  = rerank_take,
 		.reset = rerank_reset,
 };
@@ -165,7 +165,7 @@ queue_pull(PrismQueue *queue, uint32_t max_rows)
 {
 	uint32_t		   nrows;
 	const VsTopKEntry *rows =
-			prism_node_take(queue->base.child, max_rows, 0, &nrows);
+			prism_stage_take(queue->base.child, max_rows, 0, &nrows);
 
 	if (rows == NULL)
 		return false;
@@ -232,9 +232,9 @@ queue_fill(PrismQueue *queue, uint32_t n)
 }
 
 static const VsTopKEntry *
-queue_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
+queue_take(PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	PrismQueue *queue = (PrismQueue *)node;
+	PrismQueue *queue = (PrismQueue *)stage;
 
 	queue_fill(queue, n);
 	queue->pulled = true;
@@ -250,16 +250,16 @@ queue_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
 }
 
 static void
-queue_reset(PrismNode *node)
+queue_reset(PrismStage *stage)
 {
-	PrismQueue *queue = (PrismQueue *)node;
+	PrismQueue *queue = (PrismQueue *)stage;
 
 	prism_candidate_store_reset(queue->rows);
 	queue->last_returned = -INFINITY;
 	queue->pulled		 = false;
 }
 
-static const PrismNodeOps queue_ops = {
+static const PrismStageOps queue_ops = {
 		.take  = queue_take,
 		.reset = queue_reset,
 };
@@ -291,11 +291,11 @@ prism_queue_begin(
  * ---------------------------------------------------------------- */
 
 static const VsTopKEntry *
-batch_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
+batch_take(PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	PrismBatch		  *batch = (PrismBatch *)node;
-	const VsTopKEntry *rows =
-			prism_node_take(node->child, n, flags | PRISM_TAKE_SORTED, ntaken);
+	PrismBatch		  *batch = (PrismBatch *)stage;
+	const VsTopKEntry *rows	 = prism_stage_take(
+			 stage->child, n, flags | PRISM_TAKE_SORTED, ntaken);
 
 	/* The rows leave the queue, so the query may set their distances. No
 	 * row has one to an undefined query, and the rows were ordered before
@@ -307,12 +307,12 @@ batch_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
 }
 
 static void
-batch_reset(PrismNode *node)
+batch_reset(PrismStage *stage)
 {
-	(void)node;
+	(void)stage;
 }
 
-static const PrismNodeOps batch_ops = {
+static const PrismStageOps batch_ops = {
 		.take  = batch_take,
 		.reset = batch_reset,
 };

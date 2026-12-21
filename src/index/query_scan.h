@@ -29,7 +29,7 @@
 #include "index/centroid_search.h"
 #include "index/index_base.h"
 #include "index/posting_scan.h"
-#include "index/scan_nodes.h"
+#include "index/scan_stages.h"
 
 /* ----------------------------------------------------------------
  * Query statistics
@@ -123,10 +123,10 @@ typedef struct PrismQueryState
 	 * The chain the rows are pulled through, from the executor down to
 	 * the rows the scan scored. The batch is the head of it.
 	 */
-	PrismBatch	batch_node;
-	PrismQueue	queue_node;
-	PrismRerank rerank_node;
-	PrismSource source_node;
+	PrismBatch	batch_stage;
+	PrismQueue	queue_stage;
+	PrismRerank rerank_stage;
+	PrismSource source_stage;
 
 	/* Probe-order scratch: exact centroid distance + index per routed
 	 * cluster, used to re-rank the expanded probe set (prism.probe_expand).

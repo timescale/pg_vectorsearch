@@ -2,12 +2,13 @@
  * Copyright (c) 2026 Tiger Data, Inc.
  * Licensed under the PostgreSQL License. See LICENSE for details.
  *
- * scan_nodes.h - The nodes that get rows to the executor
+ * scan_stages.h - The stages that get rows to the executor
  *
- * A scan hands out its rows by pulling them through a chain of nodes,
- * each of which has a take that gives rows to the one above it, and gets
- * them by taking from its child. They are the scan's own, and are not
- * PostgreSQL plan nodes.
+ * A scan hands out its rows by pulling them through a chain of stages.
+ * A stage is a supply of the nearest rows it has not given yet, nearest
+ * first, and each stage in the chain knows them more exactly than the one
+ * below. Its take gives rows to the stage above it, and when it runs
+ * short it gets more by taking from its child.
  *
  *   batch -> queue -> rerank -> source
  *
@@ -23,54 +24,55 @@
  * pull of a scan is only the one that goes furthest.
  */
 
-#ifndef PRISM_SCAN_NODES_H
-#define PRISM_SCAN_NODES_H
+#ifndef PRISM_SCAN_STAGES_H
+#define PRISM_SCAN_STAGES_H
 
 #include "algo/topk.h"
 #include "core/memory.h"
 #include "index/candidate_store.h"
 #include "index/storage.h"
 
-typedef struct PrismNode PrismNode;
+typedef struct PrismStage PrismStage;
 
-typedef struct PrismNodeOps
+typedef struct PrismStageOps
 {
 	/*
-	 * Give up to n rows. NULL means the node has no rows left. Any
+	 * Give up to n rows. NULL means the stage has no rows left. Any
 	 * other result is the rows, which may be none when every row taken
 	 * from below was left out, valid until the next take on this
-	 * node or the ones below it. flags are those of
+	 * stage or the ones below it. flags are those of
 	 * PrismCandidateStore.
 	 */
 	const VsTopKEntry *(*take)(
-			PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken);
+			PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken);
 
 	/* Forget the rows and the position of the scan in them. */
-	void (*reset)(PrismNode *node);
-} PrismNodeOps;
+	void (*reset)(PrismStage *stage);
+} PrismStageOps;
 
-struct PrismNode
+struct PrismStage
 {
-	const PrismNodeOps *ops;
-	const char		   *name;
-	PrismNode		   *child;
+	const PrismStageOps *ops;
+	const char			*name;
+	PrismStage			*child;
 };
 
-/* Make child the node that parent takes its rows from. */
+/* Make child the stage that parent takes its rows from. */
 static inline void
-prism_node_add_child(PrismNode *parent, PrismNode *child)
+prism_stage_add_child(PrismStage *parent, PrismStage *child)
 {
 	parent->child = child;
 }
 
 static inline const VsTopKEntry *
-prism_node_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
+prism_stage_take(
+		PrismStage *stage, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	return node->ops->take(node, n, flags, ntaken);
+	return stage->ops->take(stage, n, flags, ntaken);
 }
 
-/* Reset the node and then the ones below it. */
-void prism_node_reset(PrismNode *node);
+/* Reset the stage and then the ones below it. */
+void prism_stage_reset(PrismStage *stage);
 
 /* ----------------------------------------------------------------
  * Source
@@ -78,7 +80,7 @@ void prism_node_reset(PrismNode *node);
 
 typedef struct PrismSource
 {
-	PrismNode			 base;
+	PrismStage			 base;
 	PrismCandidateStore *tier;
 	/* Rows given since the scan began */
 	uint64_t rows_given;
@@ -96,7 +98,7 @@ void prism_source_put(PrismSource *source, VsTopKEntry *rows, uint32_t nrows);
 
 typedef struct PrismRerank
 {
-	PrismNode base;
+	PrismStage base;
 
 	/* Without storage or a query to compare to, rows pass through */
 	VsStorage	*storage;
@@ -126,7 +128,7 @@ void prism_rerank_begin(
 
 typedef struct PrismQueue
 {
-	PrismNode			 base;
+	PrismStage			 base;
 	PrismCandidateStore *rows;
 
 	/* Rows a fill brings in on the first pull. 0 is all of them. */
@@ -153,7 +155,7 @@ void prism_queue_begin(
 
 typedef struct PrismBatch
 {
-	PrismNode base;
+	PrismStage base;
 
 	/* The query has no distances, so rows are given at NaN */
 	bool undefined;
@@ -161,4 +163,4 @@ typedef struct PrismBatch
 
 void prism_batch_init(PrismBatch *batch);
 
-#endif /* PRISM_SCAN_NODES_H */
+#endif /* PRISM_SCAN_STAGES_H */

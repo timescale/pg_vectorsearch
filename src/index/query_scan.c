@@ -108,13 +108,13 @@ prism_query_state_init(
 	vs_topk_init(&qs->topk, max_k);
 
 	/* The chain rows are pulled through */
-	prism_source_init(&qs->source_node, qs->memctx, index->has_replicas);
-	prism_rerank_init(&qs->rerank_node, qs->memctx);
-	prism_queue_init(&qs->queue_node, qs->memctx);
-	prism_batch_init(&qs->batch_node);
-	prism_node_add_child(&qs->rerank_node.base, &qs->source_node.base);
-	prism_node_add_child(&qs->queue_node.base, &qs->rerank_node.base);
-	prism_node_add_child(&qs->batch_node.base, &qs->queue_node.base);
+	prism_source_init(&qs->source_stage, qs->memctx, index->has_replicas);
+	prism_rerank_init(&qs->rerank_stage, qs->memctx);
+	prism_queue_init(&qs->queue_stage, qs->memctx);
+	prism_batch_init(&qs->batch_stage);
+	prism_stage_add_child(&qs->rerank_stage.base, &qs->source_stage.base);
+	prism_stage_add_child(&qs->queue_stage.base, &qs->rerank_stage.base);
+	prism_stage_add_child(&qs->batch_stage.base, &qs->queue_stage.base);
 
 	/* Posting scan iterator */
 	uint32_t max_entries = prism_posting_max_entries(dim);
@@ -695,10 +695,10 @@ make_batch(PrismQueryState *qs)
 	uint32_t flags = qs->keep_ties ? PRISM_TAKE_WITH_TIES : 0;
 
 	qs->batch = (VsTopKEntry *)
-			prism_node_take(&qs->batch_node.base, qs->k, flags, &n);
+			prism_stage_take(&qs->batch_stage.base, qs->k, flags, &n);
 	qs->batch_len	  = qs->batch != NULL ? n : 0;
 	qs->batch_next	  = 0;
-	qs->rows_reranked = qs->source_node.rows_given;
+	qs->rows_reranked = qs->source_stage.rows_given;
 }
 
 uint32_t
@@ -895,8 +895,8 @@ run_query(
 	uint32_t	 nscored;
 	VsTopKEntry *scored = vs_topk_survivors(&qs->topk, &nscored);
 
-	prism_node_reset(&qs->batch_node.base);
-	prism_source_put(&qs->source_node, scored, nscored);
+	prism_stage_reset(&qs->batch_stage.base);
+	prism_source_put(&qs->source_stage, scored, nscored);
 
 	uint64_t t2 = prism_query_now_ns();
 
@@ -912,15 +912,15 @@ run_query(
 	qs->rerank_ns	  = 0;
 
 	prism_rerank_begin(
-			&qs->rerank_node,
+			&qs->rerank_stage,
 			can_rerank ? qs->index->posting_storage : NULL,
 			qs->query,
 			qs->index->dim);
 	/* A pool the user set bounds every refill, so only the automatic
 	 * one grows. */
 	prism_queue_begin(
-			&qs->queue_node, pool, g_rerank_pool == 0, !qs->query_undefined);
-	qs->batch_node.undefined = qs->query_undefined;
+			&qs->queue_stage, pool, g_rerank_pool == 0, !qs->query_undefined);
+	qs->batch_stage.undefined = qs->query_undefined;
 
 	make_batch(qs);
 	qs->nresults = qs->batch_len;
@@ -1009,7 +1009,7 @@ prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 void
 prism_query_end(PrismQueryState *qs)
 {
-	prism_node_reset(&qs->batch_node.base);
+	prism_stage_reset(&qs->batch_stage.base);
 	qs->batch	   = NULL;
 	qs->batch_len  = 0;
 	qs->batch_next = 0;
