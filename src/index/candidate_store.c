@@ -5,7 +5,9 @@
  * candidate_store.c - Scored candidates a scan has not reranked yet
  */
 
+#include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "index/candidate_store.h"
 
@@ -13,9 +15,11 @@ void
 prism_candidate_store_init(
 		PrismCandidateStore			 *store,
 		const PrismCandidateStoreOps *ops,
+		PrismStoreRole				  role,
 		VsMemCtx					  memctx)
 {
 	store->ops	  = ops;
+	store->role	  = role;
 	store->memctx = memctx;
 }
 
@@ -57,12 +61,12 @@ prism_candidate_store_reset(PrismCandidateStore *store)
 }
 
 /*
- * An array-based implementation of the candidate store, which holds
- * scored vectors and, after each batch, the leftovers that were deemed
- * to be outside the top-k. It works on the array it is given and copies
- * nothing. The nearest candidates are selected a run at a time, as far
- * as the takes reach, and each run is twice as long as the one before so
- * that taking every candidate passes over the array only a few times.
+ * An array-based implementation of the candidate store. A first tier
+ * works on the array it is given and copies nothing. A queue owns its
+ * array and grows it as rows are appended. The nearest rows are selected
+ * a run at a time, as far as the takes reach, and each run is twice as
+ * long as the one before so that taking every row passes over the array
+ * only a few times.
  */
 #define ARRAY_STORE_MAX_ENDS 34
 
@@ -85,9 +89,14 @@ typedef struct ArrayCandidateStore
 	uint32_t last_run;
 	/* Takes that have given rows since the store was filled */
 	uint32_t ntakes;
+	/* Rows appended since the last run was selected, once takes began */
+	uint32_t appended;
 	/* The index replicates rows, so runs are selected with a margin */
 	bool expect_duplicates;
+	/* The rows left are unique, so a take does not check. A queue's are. */
 	bool deduplicated;
+	/* How many rows the array has room for, when the store owns it */
+	uint32_t capacity;
 } ArrayCandidateStore;
 
 static void
@@ -98,13 +107,33 @@ array_put(
 {
 	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
 
+	assert(base->role == PRISM_STORE_FIRST_TIER);
 	store->candidates	= candidates;
 	store->ncandidates	= ncandidates;
 	store->next			= 0;
 	store->nends		= 0;
 	store->last_run		= 0;
 	store->ntakes		= 0;
+	store->appended		= 0;
 	store->deduplicated = false;
+}
+
+/*
+ * Select the want nearest of n rows to the front. A queue settles the
+ * rows tied at the cut by id, so that its rows come out by distance and
+ * then id however many takes it takes to hand them all out.
+ */
+static inline void
+select_nearest(
+		const ArrayCandidateStore *store,
+		VsTopKEntry				  *rows,
+		uint32_t				   n,
+		uint32_t				   want)
+{
+	if (store->base.role == PRISM_STORE_QUEUE)
+		vs_topk_entries_select_nearest_by_id(rows, n, want);
+	else
+		vs_topk_entries_select_nearest(rows, n, want);
 }
 
 static int
@@ -173,7 +202,9 @@ run_length_for(const ArrayCandidateStore *store, uint32_t want_unique)
  * all a query needs that ends with its first batch. After that every run
  * is at least twice as long as the one before, a top-up of a take that
  * found replicas included, so that a scan taking everything in small
- * batches passes over the rest a few times and not once for each.
+ * batches passes over the rest a few times and not once for each. After
+ * rows are appended the run covers them, so that the takes that follow
+ * work inside it.
  */
 static void
 select_next_run(ArrayCandidateStore *store, uint32_t want_unique)
@@ -187,27 +218,66 @@ select_next_run(ArrayCandidateStore *store, uint32_t want_unique)
 			run = nrest;
 		else if (run < store->last_run * 2)
 			run = store->last_run * 2;
+		if (run < store->appended)
+			run = store->appended;
 	}
+	store->appended = 0;
 	if (run > nrest)
 		run = nrest;
 
-	vs_topk_entries_select_nearest(
-			store->candidates + store->next, nrest, run);
+	select_nearest(store, store->candidates + store->next, nrest, run);
 	store->ends[store->nends++] = store->next + run;
 	store->last_run				= run;
 }
 
 /*
- * Take the nearest candidates that are left and deduplicate them, until
- * max_unique are found or none are left. A candidate whose id was
- * already given is dropped.
+ * Take the rows tied with the last of the n taken, which are among the
+ * rows that are left, and put the tied run in id order. Returns how many
+ * it added. Rows are moved out of order, so the selection starts over.
+ */
+static uint32_t
+take_ties(ArrayCandidateStore *store, VsTopKEntry *taken, uint32_t n)
+{
+	Distance last  = taken[n - 1].distance;
+	uint32_t added = 0;
+
+	assert(store->deduplicated);
+	for (uint32_t i = store->next; i < store->ncandidates; i++)
+	{
+		if (store->candidates[i].distance != last)
+			continue;
+
+		VsTopKEntry tied = store->candidates[i];
+
+		store->candidates[i]			 = store->candidates[store->next];
+		store->candidates[store->next++] = tied;
+		added++;
+	}
+	if (added == 0)
+		return 0;
+
+	uint32_t run = n - 1;
+
+	while (run > 0 && taken[run - 1].distance == last)
+		run--;
+	vs_topk_entries_sort_nearest(
+			taken + run, n + added - run, n + added - run);
+
+	store->nends	= 0;
+	store->last_run = 0;
+	return added;
+}
+
+/*
+ * Take the nearest rows that are left and deduplicate them, until
+ * max_unique are found or none are left. A row whose id was already given
+ * is dropped.
  *
  * Returns a pointer into the store's own array and sets *ntaken to the
- * number of candidates there. No candidate array is copied out. The
- * caller must not free them, and they are valid until the next call on
- * the store.
+ * number of rows there. No array is copied out. The caller must not free
+ * them, and they are valid until the next call on the store.
  *
- * The candidates are selected and not sorted, unless `ordered` asks for
+ * The rows are selected and not sorted, unless PRISM_TAKE_SORTED asks for
  * it. Selecting moves the nearest to the front without putting them in
  * order, which is all a caller needs that reranks them.
  */
@@ -215,10 +285,11 @@ static const VsTopKEntry *
 array_take_unique(
 		PrismCandidateStore *base,
 		uint32_t			 max_unique,
-		bool				 ordered,
+		uint32_t			 flags,
 		uint32_t			*ntaken)
 {
-	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
+	ArrayCandidateStore *store	 = (ArrayCandidateStore *)base;
+	bool				 ordered = (flags & PRISM_TAKE_SORTED) != 0;
 	VsTopKEntry			*taken;
 	uint32_t			 n = 0;
 
@@ -258,13 +329,13 @@ array_take_unique(
 		/* Narrow a stretch much longer than the take by halves. */
 		while (need < avail / 2 && store->nends < ARRAY_STORE_MAX_ENDS)
 		{
-			vs_topk_entries_select_nearest(rest, avail, avail / 2);
+			select_nearest(store, rest, avail, avail / 2);
 			avail /= 2;
 			store->ends[store->nends++] = store->next + avail;
 		}
 		if (need < avail)
 		{
-			vs_topk_entries_select_nearest(rest, avail, need);
+			select_nearest(store, rest, avail, need);
 			avail = need;
 		}
 
@@ -286,37 +357,120 @@ array_take_unique(
 		}
 	}
 
+	if ((flags & PRISM_TAKE_WITH_TIES) && ordered && n > 0)
+		n += take_ties(store, taken, n);
+
 	if (n > 0)
 		store->ntakes++;
 	*ntaken = n;
 	return taken;
 }
 
+static VsTopKEntry *
+array_append_room(PrismCandidateStore *base, uint32_t n)
+{
+	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
+
+	assert(base->role == PRISM_STORE_QUEUE);
+
+	/* Rows already taken are no longer needed. Drop them to make room. */
+	uint32_t nrest = store->ncandidates - store->next;
+
+	if (store->next > 0 && store->next >= nrest)
+	{
+		memmove(store->candidates,
+				store->candidates + store->next,
+				(size_t)nrest * sizeof(VsTopKEntry));
+		store->ncandidates = nrest;
+		store->next		   = 0;
+	}
+
+	/* New rows can be nearer than the stretches already selected. */
+	store->nends	= 0;
+	store->last_run = 0;
+
+	store->candidates = vs_array_reserve(
+			base->memctx,
+			store->candidates,
+			&store->capacity,
+			store->ncandidates + n,
+			sizeof(VsTopKEntry));
+	return store->candidates + store->ncandidates;
+}
+
+static void
+array_append_done(PrismCandidateStore *base, uint32_t n)
+{
+	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
+
+	store->ncandidates += n;
+	if (store->ntakes > 0)
+		store->appended += n;
+}
+
+static uint32_t
+array_remaining(const PrismCandidateStore *base)
+{
+	const ArrayCandidateStore *store = (const ArrayCandidateStore *)base;
+
+	return store->ncandidates - store->next;
+}
+
 static void
 array_reset(PrismCandidateStore *base)
 {
-	array_put(base, NULL, 0);
+	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
+
+	if (base->role == PRISM_STORE_FIRST_TIER)
+	{
+		array_put(base, NULL, 0);
+		return;
+	}
+
+	/* The queue keeps its array for the next query. */
+	store->ncandidates = 0;
+	store->next		   = 0;
+	store->nends	   = 0;
+	store->last_run	   = 0;
+	store->ntakes	   = 0;
+	store->appended	   = 0;
 }
 
 static const PrismCandidateStoreOps array_store_ops = {
 		.put		 = array_put,
 		.take_unique = array_take_unique,
+		.append_room = array_append_room,
+		.append_done = array_append_done,
+		.remaining	 = array_remaining,
 		.reset		 = array_reset,
 };
 
-PrismCandidateStore *
-prism_candidate_store_create_array(VsMemCtx memctx, bool expect_duplicates)
+static ArrayCandidateStore *
+array_store_create(VsMemCtx memctx, PrismStoreRole role)
 {
 	ArrayCandidateStore *store =
 			vs_memctx_alloc0(memctx, sizeof(ArrayCandidateStore));
 
-	prism_candidate_store_init(&store->base, &array_store_ops, memctx);
+	prism_candidate_store_init(&store->base, &array_store_ops, role, memctx);
+	return store;
+}
+
+PrismCandidateStore *
+prism_candidate_store_create_first_tier(
+		VsMemCtx memctx, bool expect_duplicates)
+{
+	ArrayCandidateStore *store =
+			array_store_create(memctx, PRISM_STORE_FIRST_TIER);
+
 	store->expect_duplicates = expect_duplicates;
 	return &store->base;
 }
 
 PrismCandidateStore *
-prism_candidate_store_create(VsMemCtx memctx, bool expect_duplicates)
+prism_candidate_store_create_queue(VsMemCtx memctx)
 {
-	return prism_candidate_store_create_array(memctx, expect_duplicates);
+	ArrayCandidateStore *store = array_store_create(memctx, PRISM_STORE_QUEUE);
+
+	store->deduplicated = true;
+	return &store->base;
 }

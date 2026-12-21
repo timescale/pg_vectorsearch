@@ -118,8 +118,10 @@ typedef struct PrismQueryState
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
 
-	/* Scored rows the query has not reranked */
+	/* The first tier, scored rows the query has not reranked */
 	PrismCandidateStore *store;
+	/* The queue, reranked rows the query has not returned */
+	PrismCandidateStore *queue;
 	VsMemCtx			 rerank_ctx; /* reset after each storage call */
 
 	/* Probe-order scratch: exact centroid distance + index per routed
@@ -144,24 +146,13 @@ typedef struct PrismQueryState
 	uint32_t	 probe_refs_max; /* most they may hold, a byte budget */
 
 	/*
-	 * Reranked rows the query has not returned. A rerank adds to them and
-	 * a batch takes the nearest. They are in no order while the query is
-	 * on its first batch, which most queries never leave, and a min-heap
-	 * on exact distance once it carries on.
-	 */
-	VsTopKEntry *reranked;
-	uint32_t	 nreranked;
-	uint32_t	 reranked_cap;
-	bool		 reranked_is_heap;
-
-	/*
 	 * The batch, which is the rows the query returns next, nearest first.
 	 * A batch is k rows, or fewer when the query is about to end, or more
-	 * when keep_ties extends it through a tied run.
+	 * when keep_ties extends it through a tied run. The rows are the
+	 * queue's own, valid until the queue is next added to.
 	 */
 	VsTopKEntry *batch;
 	uint32_t	 batch_len;
-	uint32_t	 batch_cap;
 	uint32_t	 batch_next; /* the row prism_query_next returns next */
 	/* Rows in the first batch */
 	uint32_t nresults;

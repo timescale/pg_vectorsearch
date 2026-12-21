@@ -244,15 +244,13 @@ void vs_topk_entries_select_nearest(
 		VsTopKEntry *entries, uint32_t n, uint32_t want);
 
 /*
- * A min-heap of entries on distance, with equal distances ordered by id.
- * Heapify makes one of n entries in any order. Push adds an entry to a
- * heap of n entries, in an array with room for it. Pop removes the
- * nearest entry from a heap of n entries, n > 0.
+ * Like vs_topk_entries_select_nearest, but of the entries tied at the
+ * cut, those with the smallest ids make it to the front. The rest of the
+ * tied run follows them in id order, so a caller that takes the entries
+ * in turn sees them by distance and then id.
  */
-void vs_topk_entries_heapify(VsTopKEntry *entries, uint32_t n);
-void
-vs_topk_entries_heap_push(VsTopKEntry *heap, uint32_t n, VsTopKEntry entry);
-VsTopKEntry vs_topk_entries_heap_pop(VsTopKEntry *heap, uint32_t n);
+void vs_topk_entries_select_nearest_by_id(
+		VsTopKEntry *entries, uint32_t n, uint32_t want);
 
 /*
  * Rows to return from a distance-sorted result when the caller breaks

@@ -844,76 +844,28 @@ settle_cut_ties_by_id(VsTopKEntry *entries, uint32_t n, uint32_t want)
 		  cmp_by_distance_then_id);
 }
 
-/* Resolve ties across the cut before sorting just the selected prefix. */
-uint32_t
-vs_topk_entries_sort_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+void
+vs_topk_entries_select_nearest_by_id(
+		VsTopKEntry *entries, uint32_t n, uint32_t want)
 {
 	if (want < n && want > 0)
 	{
 		quickselect_by_distance(entries, n, want);
 		settle_cut_ties_by_id(entries, n, want);
 	}
-	else if (want > n)
+}
+
+/* Resolve ties across the cut before sorting just the selected prefix. */
+uint32_t
+vs_topk_entries_sort_nearest(VsTopKEntry *entries, uint32_t n, uint32_t want)
+{
+	if (want > n)
 		want = n;
+	vs_topk_entries_select_nearest_by_id(entries, n, want);
 
 	if (want > 1)
 		qsort(entries, want, sizeof(VsTopKEntry), cmp_by_distance_then_id);
 	return want;
-}
-
-void
-vs_topk_entries_heap_push(VsTopKEntry *heap, uint32_t n, VsTopKEntry entry)
-{
-	uint32_t i = n;
-
-	while (i > 0)
-	{
-		uint32_t parent = (i - 1) / 2;
-
-		if (!entry_before(&entry, &heap[parent]))
-			break;
-		heap[i] = heap[parent];
-		i		= parent;
-	}
-	heap[i] = entry;
-}
-
-/* Settle `entry` into the heap of n entries from position i downward. */
-static void
-heap_sift_down(VsTopKEntry *heap, uint32_t n, uint32_t i, VsTopKEntry entry)
-{
-	for (;;)
-	{
-		uint32_t child = 2 * i + 1;
-
-		if (child >= n)
-			break;
-		if (child + 1 < n && entry_before(&heap[child + 1], &heap[child]))
-			child++;
-		if (!entry_before(&heap[child], &entry))
-			break;
-		heap[i] = heap[child];
-		i		= child;
-	}
-	heap[i] = entry;
-}
-
-void
-vs_topk_entries_heapify(VsTopKEntry *entries, uint32_t n)
-{
-	for (uint32_t i = n / 2; i-- > 0;)
-		heap_sift_down(entries, n, i, entries[i]);
-}
-
-VsTopKEntry
-vs_topk_entries_heap_pop(VsTopKEntry *heap, uint32_t n)
-{
-	VsTopKEntry nearest = heap[0];
-
-	n--;
-	if (n > 0)
-		heap_sift_down(heap, n, 0, heap[n]);
-	return nearest;
 }
 
 uint32_t
