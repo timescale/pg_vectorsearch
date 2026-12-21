@@ -55,6 +55,13 @@ char *prism_buildphasename(int64 phasenum);
  */
 double prism_estimate_heap_tuples(Relation heap);
 
+/*
+ * Estimated rows an index covers: prism_estimate_heap_tuples() scaled by the
+ * selectivity of the index predicate for a partial index. Drives automatic
+ * sizing in the build and in maintenance.
+ */
+double prism_estimate_index_tuples(Relation heap, Relation index);
+
 /* do_parallel_build (the shared parallel build entry) is declared in
  * index/parallel_build.h, included above. */
 
