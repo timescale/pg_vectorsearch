@@ -139,6 +139,12 @@ many mean routing overhead and starved k-means training.
     setting. A probe's cost is pages read, so the resting size is
     denominated in pages and follows from the dimension.
     `prism_index_settings()` reports both derived values.
+
+    For a partial index, `rows` is PostgreSQL's estimate of how many
+    rows match the index's `WHERE` clause, taken from the table's
+    statistics. Run `ANALYZE` after a bulk load and before building or
+    rebuilding a partial index: without statistics PostgreSQL guesses,
+    and the guess can be far from the real number of matching rows.
 - **Inspect the target:** `SELECT prism_auto_nlist(100000, 768);`
   computes the automatic `nlist` for that row count and dimension using
   the default `target_pages`. Pass the index's `target_pages` as a third
