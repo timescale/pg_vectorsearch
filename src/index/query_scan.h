@@ -29,6 +29,7 @@
 #include "index/centroid_search.h"
 #include "index/index_base.h"
 #include "index/posting_scan.h"
+#include "index/scan_operators.h"
 
 /* ----------------------------------------------------------------
  * Query statistics
@@ -118,11 +119,14 @@ typedef struct PrismQueryState
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
 
-	/* The first tier, scored rows the query has not reranked */
-	PrismCandidateStore *store;
-	/* The queue, reranked rows the query has not returned */
-	PrismCandidateStore *queue;
-	VsMemCtx			 rerank_ctx; /* reset after each storage call */
+	/*
+	 * The chain the rows are pulled through, from the executor down to
+	 * the rows the scan scored. The batch is the head of it.
+	 */
+	PrismBatch	batch_op;
+	PrismQueue	queue_op;
+	PrismRerank rerank_op;
+	PrismSource source_op;
 
 	/* Probe-order scratch: exact centroid distance + index per routed
 	 * cluster, used to re-rank the expanded probe set (prism.probe_expand).
@@ -157,13 +161,7 @@ typedef struct PrismQueryState
 	/* Rows in the first batch */
 	uint32_t nresults;
 
-	/* Rerank candidates the first batch may draw from. 0 is no limit. */
-	uint32_t pool;
-	/* Fewest rows a later rerank takes from the store at once. 0 when
-	 * the pool was set by the user, which bounds every rerank. */
-	uint32_t refill_rows;
-
-	/* Rows given to the rerank so far, and the time spent making
+	/* Rows the source has given so far, and the time spent making
 	 * batches, which is the reranks and the selection of their rows */
 	uint64_t rows_reranked;
 	uint64_t rerank_ns;

@@ -107,11 +107,14 @@ prism_query_state_init(
 	/* Top-K */
 	vs_topk_init(&qs->topk, max_k);
 
-	/* Scored rows waiting to be reranked */
-	qs->store = prism_candidate_store_create_first_tier(
-			qs->memctx, index->has_replicas);
-	qs->queue	   = prism_candidate_store_create_queue(qs->memctx);
-	qs->rerank_ctx = vs_memctx_create(qs->memctx, "prism rerank");
+	/* The chain rows are pulled through */
+	prism_source_init(&qs->source_op, qs->memctx, index->has_replicas);
+	prism_rerank_init(&qs->rerank_op, qs->memctx);
+	prism_queue_init(&qs->queue_op, qs->memctx);
+	prism_batch_init(&qs->batch_op);
+	prism_operator_add_child(&qs->rerank_op.base, &qs->source_op.base);
+	prism_operator_add_child(&qs->queue_op.base, &qs->rerank_op.base);
+	prism_operator_add_child(&qs->batch_op.base, &qs->queue_op.base);
 
 	/* Posting scan iterator */
 	uint32_t max_entries = prism_posting_max_entries(dim);
@@ -681,89 +684,21 @@ prism_query_now_ns(void)
 	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
-/* Fewest and most rows a rerank past the first takes from the store */
-#define PRISM_REFILL_MIN_ROWS 64
-#define PRISM_REFILL_MAX_ROWS 4096
-
 /*
- * Rerank up to max_rows more rows from the first tier, the nearest by
- * approximate distance, and add them to the queue. Without rerank the
- * rows are added at their approximate distance. A row nearer than
- * `last_returned` is left out, because it cannot join the rows already
- * returned. Returns false when the first tier had no rows left.
- */
-static bool
-rerank_into_queue(
-		PrismQueryState *qs, uint32_t max_rows, Distance last_returned)
-{
-	uint32_t		   ncands;
-	const VsTopKEntry *cands = prism_candidate_store_take_unique(
-			qs->store, max_rows, qs->rerank ? 0 : PRISM_TAKE_SORTED, &ncands);
-
-	if (ncands == 0)
-		return false;
-
-	/* The rows are scored into room past the others, then kept or left out. */
-	VsTopKEntry *scored = prism_candidate_store_append_room(qs->queue, ncands);
-	uint32_t	 nscored = ncands;
-
-	if (qs->rerank)
-	{
-		/* A single pull can skip many batches. Release detoasted vectors
-		 * and other storage scratch after each attempt. */
-		VsMemCtx caller = vs_memctx_switch(qs->rerank_ctx);
-
-		nscored = vs_storage_rerank(
-				qs->index->posting_storage,
-				qs->query,
-				qs->index->dim,
-				cands,
-				ncands,
-				scored);
-		vs_memctx_switch(caller);
-		vs_memctx_reset(qs->rerank_ctx);
-	}
-	else
-		memcpy(scored, cands, (size_t)ncands * sizeof(VsTopKEntry));
-
-	uint32_t kept = 0;
-
-	for (uint32_t i = 0; i < nscored; i++)
-	{
-		/* A row without a distance cannot be ordered. */
-		if (isnan(scored[i].distance) || scored[i].distance < last_returned)
-			continue;
-		scored[kept++] = scored[i];
-	}
-	prism_candidate_store_append_done(qs->queue, kept);
-
-	qs->rows_reranked += ncands;
-	return true;
-}
-
-/*
- * Make the batch from the nearest rows of the queue, k of them, or with
+ * Make the batch, which is the nearest k rows the chain has, or with
  * keep_ties also the rows tied with the last.
  */
 static void
 make_batch(PrismQueryState *qs)
 {
 	uint32_t n;
-	uint32_t flags = PRISM_TAKE_SORTED |
-					 (qs->keep_ties ? PRISM_TAKE_WITH_TIES : 0);
+	uint32_t flags = qs->keep_ties ? PRISM_TAKE_WITH_TIES : 0;
 
-	/* The rows leave the queue, so the query may set their distances. */
 	qs->batch = (VsTopKEntry *)
-			prism_candidate_store_take_unique(qs->queue, qs->k, flags, &n);
-
-	/* No row has a distance to an undefined query. Set after the rows
-	 * were ordered, which needs real distances. */
-	if (qs->query_undefined)
-		for (uint32_t i = 0; i < n; i++)
-			qs->batch[i].distance = NAN;
-
-	qs->batch_len  = n;
-	qs->batch_next = 0;
+			prism_operator_take(&qs->batch_op.base, qs->k, flags, &n);
+	qs->batch_len	  = qs->batch != NULL ? n : 0;
+	qs->batch_next	  = 0;
+	qs->rows_reranked = qs->source_op.rows_given;
 }
 
 uint32_t
@@ -960,35 +895,32 @@ run_query(
 	uint32_t	 nscored;
 	VsTopKEntry *scored = vs_topk_survivors(&qs->topk, &nscored);
 
-	prism_candidate_store_reset(qs->store);
-	prism_candidate_store_put(qs->store, scored, nscored);
+	prism_operator_reset(&qs->batch_op.base);
+	prism_source_put(&qs->source_op, scored, nscored);
 
 	uint64_t t2 = prism_query_now_ns();
 
 	/* Later reranks read the query, so it has to outlive the caller's. */
 	if (qvec != qs->query_buf)
 		memcpy(qs->query_buf, qvec, qs->index->dim * sizeof(float));
-	qs->query	  = qs->query_buf;
-	qs->k		  = k;
-	qs->nprobe	  = nprobe;
-	qs->rerank	  = can_rerank;
-	qs->keep_ties = collect_ties;
-	qs->pool	  = pool;
-	/* A pool the user set bounds every rerank, so only the automatic
-	 * one grows. */
-	qs->refill_rows	  = g_rerank_pool == 0 ? PRISM_REFILL_MIN_ROWS : 0;
+	qs->query		  = qs->query_buf;
+	qs->k			  = k;
+	qs->nprobe		  = nprobe;
+	qs->rerank		  = can_rerank;
+	qs->keep_ties	  = collect_ties;
 	qs->rows_reranked = 0;
 	qs->rerank_ns	  = 0;
-	prism_candidate_store_reset(qs->queue);
 
-	/* A rerank leaves out rows that are gone, so more are taken until
-	 * the first batch has its k rows or the store has none left. */
-	bool store_has_rows =
-			rerank_into_queue(qs, pool > 0 ? pool : UINT32_MAX, -INFINITY);
-
-	while (store_has_rows && prism_candidate_store_remaining(qs->queue) < k)
-		store_has_rows = rerank_into_queue(
-				qs, k - prism_candidate_store_remaining(qs->queue), -INFINITY);
+	prism_rerank_begin(
+			&qs->rerank_op,
+			can_rerank ? qs->index->posting_storage : NULL,
+			qs->query,
+			qs->index->dim);
+	/* A pool the user set bounds every refill, so only the automatic
+	 * one grows. */
+	prism_queue_begin(
+			&qs->queue_op, pool, g_rerank_pool == 0, !qs->query_undefined);
+	qs->batch_op.undefined = qs->query_undefined;
 
 	make_batch(qs);
 	qs->nresults = qs->batch_len;
@@ -1048,54 +980,13 @@ prism_query_begin(
  * Carry the query on past a batch that has been returned in full.
  *
  * prism_query_next calls this when the executor wants another row and
- * the batch has none left. It reranks more rows from the first tier, so
- * that the next batch again has about a pool of reranked rows to choose
- * from, and then makes that batch from the nearest of them. Returns false
- * when the query has no rows left.
- *
- * A rerank fetches from the heap, so with the automatic pool it takes a
- * good number of rows at once, and more each time while the query keeps
- * being pulled.
+ * the batch has none left. It pulls the next batch through the chain.
+ * Returns false when the query has no rows left.
  */
 static bool
 continue_past_batch(PrismQueryState *qs)
 {
-	uint64_t started		= prism_query_now_ns();
-	bool	 store_has_rows = true;
-
-	/* A late row can be nearer than the last row already returned. */
-	Distance last_returned = qs->batch_len > 0
-								   ? qs->batch[qs->batch_len - 1].distance
-								   : -INFINITY;
-
-	/* A refill can be invisible or below the last distance. Leave room
-	 * for a full refill even when only a few rows are missing. */
-	uint32_t target = qs->pool;
-	if (target > 0 && target - qs->k < qs->k)
-		target = 2 * qs->k;
-
-	do
-	{
-		uint32_t nqueued = prism_candidate_store_remaining(qs->queue);
-
-		if (nqueued >= target)
-			break;
-
-		uint32_t nrows = target - nqueued;
-		if (nrows > qs->pool)
-			nrows = qs->pool;
-
-		if (qs->refill_rows > 0)
-		{
-			if (nrows < qs->refill_rows)
-				nrows = qs->refill_rows;
-			if (qs->refill_rows < PRISM_REFILL_MAX_ROWS)
-				qs->refill_rows *= 2;
-		}
-
-		store_has_rows = rerank_into_queue(qs, nrows, last_returned);
-	} while (prism_candidate_store_remaining(qs->queue) < qs->k &&
-			 store_has_rows);
+	uint64_t started = prism_query_now_ns();
 
 	make_batch(qs);
 	qs->rerank_ns += prism_query_now_ns() - started;
@@ -1118,8 +1009,7 @@ prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 void
 prism_query_end(PrismQueryState *qs)
 {
-	prism_candidate_store_reset(qs->store);
-	prism_candidate_store_reset(qs->queue);
+	prism_operator_reset(&qs->batch_op.base);
 	qs->batch	   = NULL;
 	qs->batch_len  = 0;
 	qs->batch_next = 0;
