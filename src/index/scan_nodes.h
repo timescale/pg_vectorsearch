@@ -2,11 +2,12 @@
  * Copyright (c) 2026 Tiger Data, Inc.
  * Licensed under the PostgreSQL License. See LICENSE for details.
  *
- * scan_operators.h - The stages that get rows to the executor
+ * scan_nodes.h - The nodes that get rows to the executor
  *
- * A scan hands out its rows by pulling them through a chain of
- * operators. Each operator has a take that gives rows to the one above
- * it, and gets them by taking from its child.
+ * A scan hands out its rows by pulling them through a chain of nodes,
+ * each of which has a take that gives rows to the one above it, and gets
+ * them by taking from its child. They are the scan's own, and are not
+ * PostgreSQL plan nodes.
  *
  *   batch -> queue -> rerank -> source
  *
@@ -22,55 +23,54 @@
  * pull of a scan is only the one that goes furthest.
  */
 
-#ifndef PRISM_SCAN_OPERATORS_H
-#define PRISM_SCAN_OPERATORS_H
+#ifndef PRISM_SCAN_NODES_H
+#define PRISM_SCAN_NODES_H
 
 #include "algo/topk.h"
 #include "core/memory.h"
 #include "index/candidate_store.h"
 #include "index/storage.h"
 
-typedef struct PrismOperator PrismOperator;
+typedef struct PrismNode PrismNode;
 
-typedef struct PrismOperatorOps
+typedef struct PrismNodeOps
 {
 	/*
-	 * Give up to n rows. NULL means the operator has no rows left. Any
+	 * Give up to n rows. NULL means the node has no rows left. Any
 	 * other result is the rows, which may be none when every row taken
 	 * from below was left out, valid until the next take on this
-	 * operator or the ones below it. flags are those of
+	 * node or the ones below it. flags are those of
 	 * PrismCandidateStore.
 	 */
 	const VsTopKEntry *(*take)(
-			PrismOperator *op, uint32_t n, uint32_t flags, uint32_t *ntaken);
+			PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken);
 
 	/* Forget the rows and the position of the scan in them. */
-	void (*reset)(PrismOperator *op);
-} PrismOperatorOps;
+	void (*reset)(PrismNode *node);
+} PrismNodeOps;
 
-struct PrismOperator
+struct PrismNode
 {
-	const PrismOperatorOps *ops;
-	const char			   *name;
-	PrismOperator		   *child;
+	const PrismNodeOps *ops;
+	const char		   *name;
+	PrismNode		   *child;
 };
 
-/* Make child the operator that op takes its rows from. */
+/* Make child the node that parent takes its rows from. */
 static inline void
-prism_operator_add_child(PrismOperator *op, PrismOperator *child)
+prism_node_add_child(PrismNode *parent, PrismNode *child)
 {
-	op->child = child;
+	parent->child = child;
 }
 
 static inline const VsTopKEntry *
-prism_operator_take(
-		PrismOperator *op, uint32_t n, uint32_t flags, uint32_t *ntaken)
+prism_node_take(PrismNode *node, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
-	return op->ops->take(op, n, flags, ntaken);
+	return node->ops->take(node, n, flags, ntaken);
 }
 
-/* Reset the operator and then the ones below it. */
-void prism_operator_reset(PrismOperator *op);
+/* Reset the node and then the ones below it. */
+void prism_node_reset(PrismNode *node);
 
 /* ----------------------------------------------------------------
  * Source
@@ -78,7 +78,7 @@ void prism_operator_reset(PrismOperator *op);
 
 typedef struct PrismSource
 {
-	PrismOperator		 base;
+	PrismNode			 base;
 	PrismCandidateStore *tier;
 	/* Rows given since the scan began */
 	uint64_t rows_given;
@@ -96,7 +96,7 @@ void prism_source_put(PrismSource *source, VsTopKEntry *rows, uint32_t nrows);
 
 typedef struct PrismRerank
 {
-	PrismOperator base;
+	PrismNode base;
 
 	/* Without storage or a query to compare to, rows pass through */
 	VsStorage	*storage;
@@ -126,7 +126,7 @@ void prism_rerank_begin(
 
 typedef struct PrismQueue
 {
-	PrismOperator		 base;
+	PrismNode			 base;
 	PrismCandidateStore *rows;
 
 	/* Rows a fill brings in on the first pull. 0 is all of them. */
@@ -153,7 +153,7 @@ void prism_queue_begin(
 
 typedef struct PrismBatch
 {
-	PrismOperator base;
+	PrismNode base;
 
 	/* The query has no distances, so rows are given at NaN */
 	bool undefined;
@@ -161,4 +161,4 @@ typedef struct PrismBatch
 
 void prism_batch_init(PrismBatch *batch);
 
-#endif /* PRISM_SCAN_OPERATORS_H */
+#endif /* PRISM_SCAN_NODES_H */
