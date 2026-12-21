@@ -184,33 +184,25 @@ queue_pull(PrismQueue *queue, uint32_t max_rows)
 	return true;
 }
 
-/* The first pull brings in the pool, and then enough for n rows. */
-static void
-queue_fill_first(PrismQueue *queue, uint32_t n)
-{
-	bool more = queue_pull(queue, queue->pool > 0 ? queue->pool : UINT32_MAX);
-
-	/* A pull leaves out rows that are gone, so more are taken until there
-	 * are n rows or nothing is left. */
-	while (more && prism_candidate_store_remaining(queue->rows) < n)
-		more = queue_pull(
-				queue, n - prism_candidate_store_remaining(queue->rows));
-}
-
 /*
- * A later pull tops the queue up to about a pool of rows. A pull fetches
- * from the heap, so with the automatic pool it takes a good number of rows
- * at once, and more each time while the scan keeps being pulled.
+ * Bring in rows from below until the queue has n, or about a pool of
+ * them. A pull fetches from the heap, so after the first one the
+ * automatic pool takes a good number of rows at once, and more each time
+ * while the scan keeps being pulled.
+ *
+ * A pull leaves out rows that are gone, or nearer than the last row
+ * returned, so after the first batch it aims for room to spare. Before
+ * it, only the rows missing are taken once the pool is in.
  */
 static void
-queue_fill_again(PrismQueue *queue, uint32_t n)
+queue_fill(PrismQueue *queue, uint32_t n)
 {
-	bool more = true;
+	bool	 later	= queue->pulled;
+	bool	 more	= true;
+	bool	 first	= true;
+	uint32_t target = queue->pool > 0 ? queue->pool : UINT32_MAX;
 
-	/* A pull can be invisible or below the last distance. Leave room for
-	 * a full pull even when only a few rows are missing. */
-	uint32_t target = queue->pool;
-	if (target > 0 && target - n < n)
+	if (later && queue->pool > 0 && queue->pool < 2 * n)
 		target = 2 * n;
 
 	do
@@ -221,10 +213,12 @@ queue_fill_again(PrismQueue *queue, uint32_t n)
 			break;
 
 		uint32_t nrows = target - nqueued;
-		if (nrows > queue->pool)
-			nrows = queue->pool;
 
-		if (queue->refill_rows > 0)
+		if (queue->pool > 0 && nrows > queue->pool)
+			nrows = queue->pool;
+		if (!later && !first)
+			nrows = n - nqueued;
+		if (later && queue->refill_rows > 0)
 		{
 			if (nrows < queue->refill_next)
 				nrows = queue->refill_next;
@@ -232,7 +226,8 @@ queue_fill_again(PrismQueue *queue, uint32_t n)
 				queue->refill_next *= 2;
 		}
 
-		more = queue_pull(queue, nrows);
+		more  = queue_pull(queue, nrows);
+		first = false;
 	} while (more && prism_candidate_store_remaining(queue->rows) < n);
 }
 
@@ -241,10 +236,7 @@ queue_take(PrismOperator *op, uint32_t n, uint32_t flags, uint32_t *ntaken)
 {
 	PrismQueue *queue = (PrismQueue *)op;
 
-	if (!queue->pulled)
-		queue_fill_first(queue, n);
-	else
-		queue_fill_again(queue, n);
+	queue_fill(queue, n);
 	queue->pulled = true;
 
 	const VsTopKEntry *rows =
