@@ -83,6 +83,8 @@ typedef struct ArrayCandidateStore
 	uint32_t nends;
 	/* Length of the last selection over the entire remaining array */
 	uint32_t last_run;
+	/* Takes that have given rows since the store was filled */
+	uint32_t ntakes;
 	/* The index replicates rows, so runs are selected with a margin */
 	bool expect_duplicates;
 	bool deduplicated;
@@ -101,6 +103,7 @@ array_put(
 	store->next			= 0;
 	store->nends		= 0;
 	store->last_run		= 0;
+	store->ntakes		= 0;
 	store->deduplicated = false;
 }
 
@@ -166,8 +169,11 @@ run_length_for(const ArrayCandidateStore *store, uint32_t want_unique)
 /*
  * Select the next run, the nearest of the candidates that are left.
  *
- * Double even when topping up a take that found replicas. Otherwise
- * each small shortfall can restart selection over the entire tail.
+ * The first take of a store selects only what it is short of, which is
+ * all a query needs that ends with its first batch. After that every run
+ * is at least twice as long as the one before, a top-up of a take that
+ * found replicas included, so that a scan taking everything in small
+ * batches passes over the rest a few times and not once for each.
  */
 static void
 select_next_run(ArrayCandidateStore *store, uint32_t want_unique)
@@ -175,10 +181,15 @@ select_next_run(ArrayCandidateStore *store, uint32_t want_unique)
 	uint32_t nrest = store->ncandidates - store->next;
 	uint32_t run   = run_length_for(store, want_unique);
 
-	if (store->last_run >= nrest / 2)
+	if (store->ntakes > 0)
+	{
+		if (store->last_run >= nrest / 2)
+			run = nrest;
+		else if (run < store->last_run * 2)
+			run = store->last_run * 2;
+	}
+	if (run > nrest)
 		run = nrest;
-	else if (run < store->last_run * 2)
-		run = store->last_run * 2;
 
 	vs_topk_entries_select_nearest(
 			store->candidates + store->next, nrest, run);
@@ -275,6 +286,8 @@ array_take_unique(
 		}
 	}
 
+	if (n > 0)
+		store->ntakes++;
 	*ntaken = n;
 	return taken;
 }

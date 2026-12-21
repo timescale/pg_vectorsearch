@@ -29,8 +29,8 @@
 
 typedef struct PrismCandidateStore PrismCandidateStore;
 
-/* At half load this limits the array store's id table to 32 KiB. */
-#define PRISM_STORE_MAX_GIVEN 2048
+/* At half load this limits the array store's id table to 256 KiB. */
+#define PRISM_STORE_MAX_GIVEN 16384
 
 typedef struct PrismCandidateStoreOps
 {
