@@ -114,6 +114,15 @@ typedef struct PrismQueryState
 	uint32_t			  cand_cap;
 	uint32_t			  ncandidates;
 
+	/* What begin set up for the search, which runs on the first pull */
+	uint32_t		 k;
+	uint32_t		 nprobe;
+	VsDistanceMode	 mode;
+	bool			 can_rerank;
+	bool			 collect_ties;
+	PrismQueryStats *stats;
+	bool			 searched;
+
 	/* Probe-order scratch: exact centroid distance + index per routed
 	 * cluster, used to re-rank the expanded probe set (prism.probe_expand).
 	 * Sized to max_nprobe at init. */
@@ -165,8 +174,11 @@ void prism_query_state_cleanup(PrismQueryState *qs);
 /*
  * Start one ANN search query. The rows come from prism_query_next.
  *
- * Normalizes the query (cosine), runs beam search over centroids,
- * scans posting lists, and collects approximate candidates.
+ * Starting a query only sets it up, and keeps its own copy of the query
+ * vector. The search runs on the first pull, which normalizes the query
+ * (cosine), runs beam search over centroids, scans posting lists, and
+ * collects approximate candidates. The stats are filled in then, so the
+ * caller keeps them valid until the first pull has returned.
  *
  * The query may be NULL when the caller has none, such as a NULL ORDER BY
  * argument. No row has a distance to it, and none to a zero vector under

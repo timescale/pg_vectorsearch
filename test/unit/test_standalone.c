@@ -1099,6 +1099,165 @@ TEST(query_rows_pulled_match_execute)
 	vs_free(vecs);
 }
 
+/*
+ * Starting a query searches nothing. The search runs on the first pull,
+ * and the query is its own copy by then.
+ */
+TEST(query_begin_searches_nothing_until_the_first_pull)
+{
+	uint32_t dim = 32, nvecs = 600, k = 10, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	float *query = vs_alloc(dim * sizeof(float));
+	memcpy(query, vecs + (size_t)97 * dim, dim * sizeof(float));
+
+	PrismQueryStats stats = {0};
+	uint32_t		nwant = prism_query_execute(
+			   &qs,
+			   query,
+			   k,
+			   nlist,
+			   VS_DISTANCE_MODE_ASYMMETRIC,
+			   true,
+			   false,
+			   NULL);
+	uint64_t want_ids[10];
+
+	for (uint32_t i = 0; i < nwant; i++)
+		want_ids[i] = qs.candidates[qs.result_order[i]].id;
+
+	prism_query_begin(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+	ASSERT_EQ(0, stats.clusters_scanned, "no list is read at begin");
+	ASSERT_EQ(0, stats.centroid_ns, "no routing is timed at begin");
+
+	/* The caller's vector can be reused before the first pull. */
+	memset(query, 0, dim * sizeof(float));
+
+	PrismQueryRow row;
+	uint32_t	  n = 0;
+
+	ASSERT_TRUE(prism_query_next(&qs, &row), "the first pull finds a row");
+	ASSERT_TRUE(stats.clusters_scanned > 0, "the first pull reads lists");
+	ASSERT_TRUE(stats.centroid_ns > 0, "and times the routing");
+	do
+	{
+		ASSERT_TRUE(n < nwant, "no more rows than a whole run gives");
+		ASSERT_TRUE(want_ids[n] == row.id, "the rows of the whole run");
+		n++;
+	} while (prism_query_next(&qs, &row));
+	ASSERT_EQ(nwant, n, "every row comes");
+
+	prism_query_end(&qs);
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(query);
+	vs_free(vecs);
+}
+
+/*
+ * A query ended before its first pull never searches, and the state is
+ * ready for the next query.
+ */
+TEST(query_ended_before_the_first_pull_then_reused)
+{
+	uint32_t dim = 32, nvecs = 600, k = 10, nlist = 6;
+	float	*vecs = make_vectors(nvecs, dim, 42);
+
+	PrismIndexConfig config = {
+			.nlist		   = nlist,
+			.metric		   = DISTANCE_L2,
+			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
+			.encode_rabitq = true,
+			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
+	};
+	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nlist);
+
+	const float *query = vecs + (size_t)97 * dim;
+	uint32_t	 nwant = prism_query_execute(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			NULL);
+	uint64_t want_ids[10];
+
+	for (uint32_t i = 0; i < nwant; i++)
+		want_ids[i] = qs.candidates[qs.result_order[i]].id;
+
+	PrismQueryStats stats = {0};
+	PrismQueryRow	row;
+
+	prism_query_begin(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+	prism_query_end(&qs);
+	ASSERT_FALSE(prism_query_next(&qs, &row), "an ended query gives no rows");
+	ASSERT_EQ(0, stats.clusters_scanned, "and reads no list");
+	ASSERT_EQ(0, stats.centroid_ns, "and times no routing");
+
+	/* The state serves the next query as if nothing had happened. */
+	memset(&stats, 0, sizeof(stats));
+	prism_query_begin(
+			&qs,
+			query,
+			k,
+			nlist,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			false,
+			&stats);
+
+	uint32_t n = 0;
+
+	while (prism_query_next(&qs, &row))
+	{
+		ASSERT_TRUE(n < nwant, "no more rows than a whole run gives");
+		ASSERT_TRUE(want_ids[n] == row.id, "the rows of the whole run");
+		n++;
+	}
+	ASSERT_EQ(nwant, n, "every row comes");
+	ASSERT_TRUE(stats.clusters_scanned > 0, "the new query reads lists");
+
+	prism_query_end(&qs);
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+	vs_free(vecs);
+}
+
 /* Ending a query early leaves nothing behind for the next one. */
 TEST(query_ended_early_then_reused)
 {

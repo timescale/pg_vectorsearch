@@ -42,6 +42,9 @@ struct PrismQueryCtx
 	PrismQueryState search;
 	bool			has_query_state;
 	uint64_t		last_routing_ns; /* centroid routing time, last query */
+	/* What the search measures, filled in by the first pull. */
+	PrismQueryStats search_stats;
+	bool			routing_pending;
 
 	/* Reranking (standalone-specific) */
 	VsTopK		 rerank_topk;
@@ -224,11 +227,18 @@ prism_query_ctx_begin(
 	vs_memctx_reset(ctx->arena);
 	VsMemCtx old = vs_memctx_switch(ctx->arena);
 	/* No ties, so that a caller gets at most the k rows it asked for. */
-	PrismQueryStats stats = {0};
+	memset(&ctx->search_stats, 0, sizeof(ctx->search_stats));
 	prism_query_begin(
-			&ctx->search, query, k, nprobe, mode, rerank, false, &stats);
+			&ctx->search,
+			query,
+			k,
+			nprobe,
+			mode,
+			rerank,
+			false,
+			&ctx->search_stats);
 	vs_memctx_switch(old);
-	ctx->last_routing_ns = stats.centroid_ns;
+	ctx->routing_pending = true;
 	return true;
 }
 
@@ -237,7 +247,17 @@ prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id)
 {
 	PrismQueryRow row;
 
-	if (!prism_query_next(&ctx->search, &row))
+	/* The first pull runs the search, which allocates for the query. */
+	VsMemCtx old   = vs_memctx_switch(ctx->arena);
+	bool	 found = prism_query_next(&ctx->search, &row);
+
+	vs_memctx_switch(old);
+	if (ctx->routing_pending)
+	{
+		ctx->routing_pending = false;
+		ctx->last_routing_ns = ctx->search_stats.centroid_ns;
+	}
+	if (!found)
 		return false;
 
 	*result_id = prism_posting_decode_vector_id(row.id);

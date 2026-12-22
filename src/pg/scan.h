@@ -18,7 +18,7 @@
 #include <access/relscan.h>
 
 /* ----------------------------------------------------------------
- * Scan statistics (populated by execute_search)
+ * Scan statistics (filled in by the first pull of a search)
  * ---------------------------------------------------------------- */
 
 typedef struct PrismScanStats
