@@ -162,6 +162,11 @@ typedef struct PrismScanState
 	bool			qstate_ready;
 	uint32_t		max_nprobe;
 
+	/* What the search measured, filled in by the first pull. The stats are
+	 * copied out of here once it has returned. */
+	PrismQueryStats qstats;
+	bool			search_pending;
+
 	/* Rows the enclosing LIMIT will pull, 0 when unknown */
 	uint32_t scan_bound;
 
@@ -477,11 +482,12 @@ ensure_query_state(PrismScanState *ss, uint32_t k)
 }
 
 /* ----------------------------------------------------------------
- * Search execution (called on first gettuple)
+ * Search setup (called on first gettuple)
  * ---------------------------------------------------------------- */
 
+/* Set the search up. It runs when the first row is pulled. */
 static void
-execute_search(IndexScanDesc scan)
+prepare_search(IndexScanDesc scan)
 {
 	PrismScanState *ss = (PrismScanState *)scan->opaque;
 
@@ -533,7 +539,7 @@ execute_search(IndexScanDesc scan)
 							? (uint32_t)prism_nprobe
 							: prism_auto_nprobe(ss->index_base.nlist);
 
-	PrismQueryStats qstats = {0};
+	memset(&ss->qstats, 0, sizeof(ss->qstats));
 	ss->storage.read_count = 0;
 
 	prism_query_begin(
@@ -544,33 +550,44 @@ execute_search(IndexScanDesc scan)
 			(VsDistanceMode)prism_distance_mode,
 			prism_rerank,
 			ss->keep_ties,
-			&qstats);
+			&ss->qstats);
 
-	ss->stats.clusters_scanned		  = qstats.clusters_scanned;
-	ss->stats.adaptive_probing		  = qstats.adaptive_probing;
-	ss->stats.stopped_early			  = qstats.stopped_early;
-	ss->stats.centroid_pages_read	  = qstats.centroid_pages_read;
-	ss->stats.posting_pages_read	  = qstats.posting_pages_read;
-	ss->stats.posting_pages_skipped	  = qstats.posting_pages_skipped;
-	ss->stats.posting_entries_scanned = qstats.posting_entries_scanned;
+	ss->stats.top_k	   = k;
+	ss->search_pending = true;
+}
+
+/* Take the numbers of the search that the first pull has run. */
+static void
+record_search(PrismScanState *ss)
+{
+	const PrismQueryStats *qstats = &ss->qstats;
+
+	ss->search_pending = false;
+
+	ss->stats.clusters_scanned		  = qstats->clusters_scanned;
+	ss->stats.adaptive_probing		  = qstats->adaptive_probing;
+	ss->stats.stopped_early			  = qstats->stopped_early;
+	ss->stats.centroid_pages_read	  = qstats->centroid_pages_read;
+	ss->stats.posting_pages_read	  = qstats->posting_pages_read;
+	ss->stats.posting_pages_skipped	  = qstats->posting_pages_skipped;
+	ss->stats.posting_entries_scanned = qstats->posting_entries_scanned;
 	ss->stats.rerank_candidates		  = ss->qstate.ncandidates;
 	ss->stats.rerank_results		  = ss->qstate.nresults;
 	ss->stats.storage_reads			  = ss->storage.read_count;
-	ss->stats.top_k					  = k;
-	ss->stats.centroid_ns			  = qstats.centroid_ns;
-	ss->stats.posting_ns			  = qstats.posting_ns;
-	ss->stats.rerank_ns				  = qstats.rerank_ns;
+	ss->stats.centroid_ns			  = qstats->centroid_ns;
+	ss->stats.posting_ns			  = qstats->posting_ns;
+	ss->stats.rerank_ns				  = qstats->rerank_ns;
 
 	/* Accumulate into the process-global diagnostic counters. */
 	g_phase_nqueries++;
-	g_phase_centroid_ns += qstats.centroid_ns;
-	g_phase_posting_ns += qstats.posting_ns;
-	g_phase_rerank_ns += qstats.rerank_ns;
-	g_phase_entries += qstats.posting_entries_scanned;
-	g_phase_rotation_ns += qstats.rotation_ns;
+	g_phase_centroid_ns += qstats->centroid_ns;
+	g_phase_posting_ns += qstats->posting_ns;
+	g_phase_rerank_ns += qstats->rerank_ns;
+	g_phase_entries += qstats->posting_entries_scanned;
+	g_phase_rotation_ns += qstats->rotation_ns;
 
 	{
-		uint32_t r = qstats.max_contrib_rank;
+		uint32_t r = qstats->max_contrib_rank;
 		g_route_sum += r;
 		if (r <= 8)
 			g_route_le[0]++;
@@ -607,12 +624,15 @@ prism_gettuple(IndexScanDesc scan, ScanDirection direction)
 		if (scan->numberOfOrderBys == 0)
 			return false;
 
-		execute_search(scan);
+		prepare_search(scan);
 	}
 
 	PrismQueryRow row;
+	bool		  found = prism_query_next(&ss->qstate, &row);
 
-	if (!prism_query_next(&ss->qstate, &row))
+	if (ss->search_pending)
+		record_search(ss);
+	if (!found)
 		return false;
 
 	scan->xs_heaptid = prism_posting_decode_tid(row.id);

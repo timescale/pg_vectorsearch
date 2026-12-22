@@ -104,6 +104,8 @@ prism_query_state_init(
 	qs->probe_refs_max = (uint32_t)(PRISM_PROBE_REFS_MAX_BYTES /
 									((size_t)dim * sizeof(float)));
 
+	qs->searched = true; /* nothing to search before a begin */
+
 	/* Top-K */
 	vs_topk_init(&qs->topk, max_k);
 
@@ -157,16 +159,6 @@ prism_query_state_cleanup(PrismQueryState *qs)
  * Per-query execution
  * ---------------------------------------------------------------- */
 
-/* The vector a query is searched with, once prepare_query has run. */
-static const float *
-prepared_query(const PrismQueryState *qs, const float *query)
-{
-	if (qs->index->metric == DISTANCE_COSINE || qs->query_undefined)
-		return qs->query_buf;
-
-	return query;
-}
-
 /*
  * Normalize a cosine query into the query buffer. A NULL query, or one
  * without direction under cosine, has no distance to any row, so any rows
@@ -188,7 +180,7 @@ prepare_query(PrismQueryState *qs, const float *query)
 		qs->query_buf[0] = 1.0f;
 	}
 
-	return prepared_query(qs, query);
+	return qs->query_undefined || cosine ? qs->query_buf : query;
 }
 
 static uint32_t
@@ -714,10 +706,11 @@ prism_query_now_ns(void)
 	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
-uint32_t
-prism_query_route(
+/* Route a query that prepare_query has already run on. */
+static uint32_t
+route_prepared(
 		PrismQueryState			 *qs,
-		const float				 *query,
+		const float				 *qvec,
 		uint32_t				  nprobe,
 		VsDistanceMode			  mode,
 		PrismCentroidSearchStats *beam_stats)
@@ -728,12 +721,23 @@ prism_query_route(
 	PrismCentroidSearchStats  local = {0};
 	PrismCentroidSearchStats *bs	= beam_stats ? beam_stats : &local;
 
-	const float *qvec  = prepare_query(qs, query);
-	uint64_t	 t_rot = prism_query_now_ns();
+	uint64_t t_rot = prism_query_now_ns();
 	vs_rabitq_rotate(qs->index->params, qvec, qs->pt_query);
 	bs->rotation_ns = prism_query_now_ns() - t_rot;
 
 	return search_centroids(qs, qvec, nprobe, mode, bs);
+}
+
+uint32_t
+prism_query_route(
+		PrismQueryState			 *qs,
+		const float				 *query,
+		uint32_t				  nprobe,
+		VsDistanceMode			  mode,
+		PrismCentroidSearchStats *beam_stats)
+{
+	return route_prepared(
+			qs, prepare_query(qs, query), nprobe, mode, beam_stats);
 }
 
 /* Cap on the rerank candidate pool (prism.rerank_pool). Candidates are
@@ -799,37 +803,21 @@ prism_query_rerank_pool_estimate(uint32_t k, uint32_t nprobe)
 	return pool < k ? k : pool;
 }
 
-/* Route, scan the posting lists and rerank, leaving the result in qs. */
-static void
-run_query(
-		PrismQueryState *qs,
-		const float		*query,
-		uint32_t		 k,
-		uint32_t		 nprobe,
-		VsDistanceMode	 mode,
-		bool			 rerank,
-		bool			 keep_ties,
-		PrismQueryStats *stats)
+/*
+ * Route, scan the posting lists and extract the candidates to rerank.
+ * This is the search, and it runs on the first pull.
+ */
+static VsTopKEntry *
+run_search(PrismQueryState *qs, uint32_t *ntuples)
 {
-	if (k > qs->max_k)
-		k = qs->max_k;
-	if (nprobe > qs->max_nprobe)
-		nprobe = qs->max_nprobe;
+	PrismQueryStats *stats	= qs->stats;
+	uint32_t		 k		= qs->k;
+	uint32_t		 nprobe = qs->nprobe;
 
 	/* reset_to_k also (re)sizes the heap when k grows between queries —
 	 * resetting first and assigning k afterwards left the heap sized for
 	 * the previous k. */
 	vs_topk_reset_to_k(&qs->topk, k);
-
-	/*
-	 * Only the rerank can tell a real tie from two estimates that happen
-	 * to meet, so without it the result is cut to k whatever the caller
-	 * asked for. Collecting a run nobody will read would buffer every
-	 * equal-distance posting for nothing.
-	 */
-	VsStorage *ps			= qs->index->posting_storage;
-	bool	   can_rerank	= rerank && ps != NULL && ps->ops->rerank != NULL;
-	bool	   collect_ties = keep_ties && can_rerank;
 
 	/*
 	 * The run has to survive the cluster scan to reach the rerank: a
@@ -845,7 +833,7 @@ run_query(
 	 * emits rows at that distance one at a time. Rows equal on distance
 	 * need no comparing, so that pass needs no buffer. Not done here.
 	 */
-	qs->topk.keep_ties = collect_ties;
+	qs->topk.keep_ties = qs->collect_ties;
 
 	/* Probe expansion: route extra leaf candidates so phase A of
 	 * scan_clusters can pick the best `nprobe` by exact centroid
@@ -860,9 +848,7 @@ run_query(
 
 	PrismCentroidSearchStats beam_stats = {0};
 	uint32_t				 ncentroids =
-			prism_query_route(qs, query, n_route, mode, &beam_stats);
-
-	const float *qvec = prepared_query(qs, query);
+			route_prepared(qs, qs->query_buf, n_route, qs->mode, &beam_stats);
 
 	uint64_t t1 = prism_query_now_ns();
 
@@ -876,7 +862,13 @@ run_query(
 	VS_INJECTION_POINT("prism-scan-routed");
 
 	scan_clusters(
-			qs, qs->beam_results, ncentroids, nprobe, mode, &qs->topk, stats);
+			qs,
+			qs->beam_results,
+			ncentroids,
+			nprobe,
+			qs->mode,
+			&qs->topk,
+			stats);
 
 	/* Rerank-pool cap: the first `pool` candidates by approximate
 	 * distance are the most promising; see prism_query_set_rerank_pool.
@@ -903,21 +895,41 @@ run_query(
 	if (pool > 0 && pool < k)
 		pool = k;
 
-	uint32_t ncands = extract_candidates(qs, pool);
+	*ntuples = extract_candidates(qs, pool);
 
 	uint64_t t2 = prism_query_now_ns();
 
+	if (stats != NULL)
+	{
+		/* clusters_scanned is set by scan_clusters (actual count). */
+		stats->centroid_pages_read = beam_stats.pages_read;
+		stats->centroid_ns		   = t1 - t0;
+		stats->posting_ns		   = t2 - t1;
+		stats->rotation_ns		   = beam_stats.rotation_ns;
+	}
+	return qs->candidates;
+}
+
+/* Rerank the candidates and pick the rows of the result. */
+static void
+rank_candidates(
+		PrismQueryState *qs, const VsTopKEntry *candidates, uint32_t ncands)
+{
+	uint32_t   k		= qs->k;
+	VsStorage *ps		= qs->index->posting_storage;
+	uint64_t   t_rerank = prism_query_now_ns();
+
 	/* Rerank with exact distances if enabled and storage supports it */
-	if (can_rerank && ncands > 0)
+	if (qs->can_rerank && ncands > 0)
 	{
 		qs->nresults = vs_storage_rerank(
 				ps,
-				qvec,
+				qs->query_buf,
 				qs->index->dim,
-				qs->candidates,
+				candidates,
 				ncands,
 				k,
-				collect_ties,
+				qs->collect_ties,
 				qs->result_order,
 				qs->result_dists);
 		/*
@@ -927,7 +939,7 @@ run_query(
 		 * a column the index cannot see, and can only order rows it is
 		 * given. Otherwise nothing above can use them, so clamp.
 		 */
-		if (!collect_ties && qs->nresults > k)
+		if (!qs->collect_ties && qs->nresults > k)
 			qs->nresults = k;
 	}
 	else
@@ -936,16 +948,16 @@ run_query(
 		for (uint32_t i = 0; i < qs->nresults; i++)
 		{
 			qs->result_order[i] = i;
-			qs->result_dists[i] = qs->candidates[i].distance;
+			qs->result_dists[i] = candidates[i].distance;
 		}
 	}
 
 #ifndef NDEBUG
 	for (uint32_t i = 0; i < qs->nresults; i++)
 	{
-		uint64_t id_i = qs->candidates[qs->result_order[i]].id;
+		uint64_t id_i = candidates[qs->result_order[i]].id;
 		for (uint32_t j = i + 1; j < qs->nresults; j++)
-			if (id_i == qs->candidates[qs->result_order[j]].id)
+			if (id_i == candidates[qs->result_order[j]].id)
 				vs_warn(VS_EXTENSION_NAME ": duplicate result at positions "
 										  "%u and %u",
 						i,
@@ -957,29 +969,36 @@ run_query(
 		for (uint32_t i = 0; i < qs->nresults; i++)
 			qs->result_dists[i] = NAN;
 
-	uint64_t t3 = prism_query_now_ns();
-
 	/* Routing-quality diagnostic: deepest probe rank contributing a final
 	 * top-k result. Low values (relative to nprobe) => over-probing; values
 	 * near nprobe => neighbors genuinely routed deep (mis-routing). */
 	uint32_t max_rank = 0;
 	for (uint32_t i = 0; i < qs->nresults; i++)
 	{
-		uint32_t r = qs->candidates[qs->result_order[i]].src;
+		uint32_t r = candidates[qs->result_order[i]].src;
 		if (r > max_rank)
 			max_rank = r;
 	}
 
-	if (stats != NULL)
+	if (qs->stats != NULL)
 	{
-		/* clusters_scanned is set by scan_clusters (actual count). */
-		stats->max_contrib_rank	   = max_rank;
-		stats->centroid_pages_read = beam_stats.pages_read;
-		stats->centroid_ns		   = t1 - t0;
-		stats->posting_ns		   = t2 - t1;
-		stats->rerank_ns		   = t3 - t2;
-		stats->rotation_ns		   = beam_stats.rotation_ns;
+		qs->stats->max_contrib_rank = max_rank;
+		qs->stats->rerank_ns		= prism_query_now_ns() - t_rerank;
 	}
+}
+
+/* Run the search, once, when the first row is asked for. */
+static void
+search_if_needed(PrismQueryState *qs)
+{
+	if (qs->searched)
+		return;
+	qs->searched = true;
+
+	uint32_t		   ntuples;
+	const VsTopKEntry *scored = run_search(qs, &ntuples);
+
+	rank_candidates(qs, scored, ntuples);
 }
 
 void
@@ -993,13 +1012,43 @@ prism_query_begin(
 		bool			 keep_ties,
 		PrismQueryStats *stats)
 {
-	run_query(qs, query, k, nprobe, mode, rerank, keep_ties, stats);
-	qs->next_result = 0;
+	if (k > qs->max_k)
+		k = qs->max_k;
+	if (nprobe > qs->max_nprobe)
+		nprobe = qs->max_nprobe;
+
+	/* The query is copied, because the caller's may be gone by the first
+	 * pull. */
+	const float *qvec = prepare_query(qs, query);
+
+	if (qvec != qs->query_buf)
+		memcpy(qs->query_buf, qvec, qs->index->dim * sizeof(float));
+
+	/*
+	 * Only the rerank can tell a real tie from two estimates that happen
+	 * to meet, so without it the result is cut to k whatever the caller
+	 * asked for. Collecting a run nobody will read would buffer every
+	 * equal-distance posting for nothing.
+	 */
+	VsStorage *ps = qs->index->posting_storage;
+
+	qs->k			 = k;
+	qs->nprobe		 = nprobe;
+	qs->mode		 = mode;
+	qs->can_rerank	 = rerank && ps != NULL && ps->ops->rerank != NULL;
+	qs->collect_ties = keep_ties && qs->can_rerank;
+	qs->stats		 = stats;
+	qs->searched	 = false;
+	qs->ncandidates	 = 0;
+	qs->nresults	 = 0;
+	qs->next_result	 = 0;
 }
 
 bool
 prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 {
+	search_if_needed(qs);
+
 	if (qs->next_result >= qs->nresults)
 		return false;
 
@@ -1015,6 +1064,7 @@ prism_query_end(PrismQueryState *qs)
 {
 	qs->nresults	= 0;
 	qs->next_result = 0;
+	qs->searched	= true;
 }
 
 uint32_t
@@ -1029,6 +1079,7 @@ prism_query_execute(
 		PrismQueryStats *stats)
 {
 	prism_query_begin(qs, query, k, nprobe, mode, rerank, keep_ties, stats);
+	search_if_needed(qs);
 	return qs->nresults;
 }
 

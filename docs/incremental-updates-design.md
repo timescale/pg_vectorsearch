@@ -496,8 +496,8 @@ lists is dead. A pre-sized "over-fetch factor" is the wrong tool.
 - **Optional refinement:** for workloads that can't tolerate the transient dip, a
   **resumable scan** with a live-result counter that **expands nprobe** (descends
   to the next-nearest centroids) when the current lists are exhausted before k
-  live results. (The scan materializes a fixed top-k up front in
-  `execute_search`; this refinement makes it resumable/expandable.)
+  live results. (The scan materializes a fixed top-k on its first
+  pull; this refinement makes it resumable/expandable.)
 
 Either way, this is about *recall* while an entry is still merely dead.
 Tombstoning it is a separate, correctness-level requirement once
