@@ -159,6 +159,90 @@ SELECT scan_stats_searches($q$
 (1 row)
 
 DROP FUNCTION scan_stats_searches(text);
+-- ============================================================
+-- Inserts do not use the recent-buffers cache
+-- ============================================================
+-- The cache holds one index per backend and is rebuilt, with a sweep of
+-- every shared buffer, on the first cached read of a different index. A
+-- statement whose rows land in several indexes -- one partial index per
+-- tenant here -- would rebuild it on almost every row, so inserts read
+-- without it. Inserts must leave the cache counters untouched, while a
+-- query still goes through the cache.
+DO $$
+DECLARE lib text;
+BEGIN
+    SELECT probin INTO STRICT lib
+        FROM pg_proc WHERE proname = 'prism_handler';
+    EXECUTE format('CREATE FUNCTION vs_routing_stats() RETURNS text
+        AS %L, ''vs_routing_stats'' LANGUAGE C', lib);
+    EXECUTE format('CREATE FUNCTION vs_phase_stats_reset() RETURNS void
+        AS %L, ''vs_phase_stats_reset'' LANGUAGE C', lib);
+END $$;
+CREATE TABLE tenant_insert_test (id serial, tenant int, v vec32(16));
+INSERT INTO tenant_insert_test (tenant, v)
+    SELECT i % 2, (SELECT array_agg(sin(i * 0.7 + j * 1.3)::real)
+                   FROM generate_series(0, 15) j)::vec32(16)
+    FROM generate_series(1, 400) i;
+CREATE INDEX tenant_insert_t0 ON tenant_insert_test USING prism (v)
+    WITH (nlist = 4) WHERE tenant = 0;
+CREATE INDEX tenant_insert_t1 ON tenant_insert_test USING prism (v)
+    WITH (nlist = 4) WHERE tenant = 1;
+SET prism.recent_buffers = on;
+SELECT vs_phase_stats_reset();
+ vs_phase_stats_reset 
+----------------------
+ 
+(1 row)
+
+-- Rows alternate between the two tenants, so each one lands in the other
+-- partial index than the row before.
+INSERT INTO tenant_insert_test (tenant, v)
+    SELECT i % 2, (SELECT array_agg(cos(i * 0.9 + j * 0.4)::real)
+                   FROM generate_series(0, 15) j)::vec32(16)
+    FROM generate_series(1, 40) i;
+SELECT substring(vs_routing_stats() FROM '^bufcache [^|]*') AS after_inserts;
+          after_inserts          
+---------------------------------
+ bufcache hits=0 cold=0 stale=0 
+(1 row)
+
+-- The first inserted row of each tenant is found through that tenant's
+-- index (row 401 has i = 1, tenant 1; row 402 has i = 2, tenant 0)...
+SELECT count(*) AS tenant1_row_found FROM (
+    SELECT id FROM tenant_insert_test WHERE tenant = 1
+    ORDER BY v <-> (SELECT array_agg(cos(1 * 0.9 + j * 0.4)::real)
+                    FROM generate_series(0, 15) j)::vec32(16)
+    LIMIT 1) t
+WHERE id = 401;
+ tenant1_row_found 
+-------------------
+                 1
+(1 row)
+
+SELECT count(*) AS tenant0_row_found FROM (
+    SELECT id FROM tenant_insert_test WHERE tenant = 0
+    ORDER BY v <-> (SELECT array_agg(cos(2 * 0.9 + j * 0.4)::real)
+                    FROM generate_series(0, 15) j)::vec32(16)
+    LIMIT 1) t
+WHERE id = 402;
+ tenant0_row_found 
+-------------------
+                 1
+(1 row)
+
+-- ...and those queries did go through the cache: the inserts left every
+-- counter at zero, so any nonzero counter now comes from the queries.
+SELECT vs_routing_stats() ~ '^bufcache [^|]*(hits|cold|stale)=[1-9]'
+    AS queries_use_cache;
+ queries_use_cache 
+-------------------
+ t
+(1 row)
+
+RESET prism.recent_buffers;
+DROP TABLE tenant_insert_test;
+DROP FUNCTION vs_routing_stats();
+DROP FUNCTION vs_phase_stats_reset();
 RESET prism.nprobe;
 RESET enable_seqscan;
 DROP TABLE scan_stats_test;

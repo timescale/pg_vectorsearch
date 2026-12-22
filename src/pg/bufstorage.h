@@ -73,6 +73,13 @@ void vs_pg_storage_set_rel(VsPgStorage *s, Relation rel, Snapshot snapshot);
 void vs_pg_storage_init_inspect(VsPgStorage *s, Relation index);
 
 /*
+ * Storage for aminsert: reads skip the recent-buffer cache, so a statement
+ * that inserts into several indexes does not rebuild the cache on each
+ * switch between them.
+ */
+void vs_pg_storage_init_insert(VsPgStorage *s, Relation index);
+
+/*
  * Toggle the backend-local buffer-id cache (prism.recent_buffers): re-pin
  * index pages via ReadRecentBuffer instead of a buffer-mapping hash
  * lookup per page. Stale entries self-heal via ReadBuffer fallback.

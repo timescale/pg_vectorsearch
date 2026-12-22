@@ -54,8 +54,9 @@
  *
  * The cache stores 4-byte buffer ids, not page data, so it does not
  * duplicate shared_buffers (~11 MB per backend for a 21 GB index).
- * One relation is cached at a time per backend; switching indexes
- * swaps the cache.
+ * One relation is cached at a time per backend; the first cached read
+ * of another index replaces the cache. Inserts and inspection read
+ * without it (pg_read_page_nocache).
  * ---------------------------------------------------------------- */
 static bool			  g_recent_buffers = true;
 static RelFileLocator g_bufcache_locator; /* zeroed = invalid */
@@ -718,22 +719,34 @@ static const VsStorageOps pg_storage_ops = {
 };
 
 /*
- * Read for a caller that sweeps the index rather than following a query's
- * access pattern -- inspection. Identical to pg_read_page minus the
- * recent-buffer cache, which for a sweep is worse than useless: its slots
- * would fill with blocks no query asks for again, evicting the ones the
- * query path reuses, and its hit/cold/stale counters would report the sweep
- * instead of the workload they exist to measure.
+ * Read without the recent-buffers cache, for callers that do not follow a
+ * query's access pattern:
+ *
+ * - Inspection sweeps the whole index. Its blocks would fill cache slots no
+ *   query asks for again, and its reads would show up in the hit/cold/stale
+ *   counters that exist to measure queries.
+ * - Inserts. The cache holds one index per backend and is rebuilt, with a
+ *   sweep of every shared buffer, on the first cached read of a different
+ *   index. A statement whose rows land in several indexes on one table (one
+ *   partial index per tenant, for example) would rebuild it on almost every
+ *   row. An insert reads its routing path through the centroid tree and the
+ *   head and tail of one posting list; going straight to ReadBuffer for
+ *   those costs a buffer-mapping lookup per page, which is far cheaper than
+ *   a sweep.
  *
  * A separate entry in the ops table rather than a flag inside pg_read_page:
  * the query path reads a page for every posting page it scans, and should
- * not test a condition that only inspection can change.
+ * not test a condition that only these callers can change.
  */
 static Page
 pg_read_page_nocache(VsStorage *self, BlockNumber blkno)
 {
-	VsPgStorage *s	 = PG_STORAGE(self);
-	Buffer		 buf = ReadBuffer(s->index, blkno);
+	VsPgStorage *s = PG_STORAGE(self);
+	Buffer		 buf;
+
+	/* One pinned buffer at a time, as in pg_read_page. */
+	Assert(s->cur_buf == InvalidBuffer);
+	buf = ReadBuffer(s->index, blkno);
 
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	s->cur_buf = buf;
@@ -754,8 +767,8 @@ static const VsStorageOps pg_storage_readstream_ops = {
 		.rerank			= pg_rerank_readstream,
 };
 
-/* Inspection: the standard ops with the cache-bypassing read. */
-static const VsStorageOps pg_storage_inspect_ops = {
+/* Inspection and inserts: cache-bypassing reads, no heap rerank. */
+static const VsStorageOps pg_storage_nocache_ops = {
 		.read_page		= pg_read_page_nocache,
 		.release_page	= pg_release_page,
 		.prefetch		= pg_prefetch_page,
@@ -771,7 +784,15 @@ void
 vs_pg_storage_init_inspect(VsPgStorage *s, Relation index)
 {
 	vs_pg_storage_init(s, index, NULL, DISTANCE_L2);
-	s->base.ops = &pg_storage_inspect_ops;
+	s->base.ops = &pg_storage_nocache_ops;
+}
+
+void
+vs_pg_storage_init_insert(VsPgStorage *s, Relation index)
+{
+	/* The metric is only used to rerank, which these ops never do. */
+	vs_pg_storage_init(s, index, NULL, DISTANCE_L2);
+	s->base.ops = &pg_storage_nocache_ops;
 }
 
 /* ----------------------------------------------------------------
