@@ -47,9 +47,9 @@ struct PrismQueryCtx
 	bool			routing_pending;
 
 	/* Reranking (standalone-specific) */
-	VsTopK		 rerank_topk;
-	VsTopKEntry *rerank_buf;
-	uint32_t	 rerank_cap;
+	VsTopK		rerank_topk;
+	PrismTuple *rerank_buf;
+	uint32_t	rerank_cap;
 
 	/* Flat/brute-force fallback buffers */
 	float				 *query_buf;
@@ -167,7 +167,7 @@ prism_query_ctx_create(PrismIndex *idx, uint32_t max_k, uint32_t max_nprobe)
 	/* Reranking buffers (used for both paged and flat) */
 	vs_topk_init(&ctx->rerank_topk, max_k);
 	ctx->rerank_cap = max_k * 16;
-	ctx->rerank_buf = vs_alloc(ctx->rerank_cap * sizeof(VsTopKEntry));
+	ctx->rerank_buf = vs_alloc(ctx->rerank_cap * sizeof(PrismTuple));
 
 	/* Child arena for transient per-query allocations */
 	ctx->arena = vs_memctx_create(memctx, "query_arena");
@@ -267,7 +267,9 @@ prism_query_ctx_next(PrismQueryCtx *ctx, uint32_t *result_id)
 void
 prism_query_ctx_end(PrismQueryCtx *ctx)
 {
-	prism_query_end(&ctx->search);
+	/* A flat index has no query state, and nothing to end. */
+	if (prism_query_ctx_pullable(ctx))
+		prism_query_end(&ctx->search);
 }
 
 static uint32_t
@@ -441,7 +443,7 @@ exec_fallback(
 		{
 			ctx->rerank_cap = ctx->topk.cand_count;
 			ctx->rerank_buf = vs_realloc(
-					ctx->rerank_buf, ctx->rerank_cap * sizeof(VsTopKEntry));
+					ctx->rerank_buf, ctx->rerank_cap * sizeof(PrismTuple));
 		}
 
 		uint32_t n_cands;
@@ -466,7 +468,7 @@ exec_fallback(
 		{
 			ctx->rerank_cap = ctx->topk.cand_count;
 			ctx->rerank_buf = vs_realloc(
-					ctx->rerank_buf, ctx->rerank_cap * sizeof(VsTopKEntry));
+					ctx->rerank_buf, ctx->rerank_cap * sizeof(PrismTuple));
 		}
 
 		vs_topk_extract_sorted(&ctx->topk, ctx->rerank_buf, &count);

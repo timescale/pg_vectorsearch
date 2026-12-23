@@ -135,8 +135,8 @@ scan_contains_vid(
 	prism_posting_scan_cluster(&scan, &topk);
 	prism_posting_scan_end_cluster(&scan);
 
-	VsTopKEntry *entries = vs_alloc(topk.cand_count * sizeof(VsTopKEntry));
-	uint32_t	 n;
+	PrismTuple *entries = vs_alloc(topk.cand_count * sizeof(PrismTuple));
+	uint32_t	n;
 	vs_topk_extract_sorted(&topk, entries, &n);
 
 	bool found = false;

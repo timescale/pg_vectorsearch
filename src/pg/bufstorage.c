@@ -395,7 +395,7 @@ pg_extend(VsStorage *self, uint32_t npages)
 static int
 cmp_tid_order(const void *a, const void *b, void *arg)
 {
-	const VsTopKEntry *cands = arg;
+	const PrismTuple *cands = arg;
 
 	/* Encoded ids are (block << 16) | offset — strictly monotonic in
 	 * (block, offset), so raw id comparison IS TID order; no need to
@@ -428,15 +428,15 @@ cmp_tid_order(const void *a, const void *b, void *arg)
  */
 static uint32_t
 pg_rerank(
-		VsStorage		  *self,
-		const float		  *query,
-		Dimension		   dim,
-		const VsTopKEntry *candidates,
-		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsStorage		 *self,
+		const float		 *query,
+		Dimension		  dim,
+		const PrismTuple *candidates,
+		uint32_t		  count,
+		uint32_t		  keep,
+		bool			  keep_ties,
+		uint32_t		 *out_indices,
+		Distance		 *out_distances)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
@@ -515,8 +515,8 @@ pg_rerank(
 	table_index_fetch_end(fetch);
 	ExecDropSingleTupleTableSlot(slot);
 
-	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
-	uint32_t	 nresults;
+	PrismTuple *entries = palloc(topk.cand_count * sizeof(PrismTuple));
+	uint32_t	nresults;
 	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
 
 	if (keep_ties)
@@ -546,12 +546,12 @@ pg_rerank(
 
 typedef struct RerankStreamState
 {
-	const VsTopKEntry *candidates;
-	const uint32_t	  *order;
-	VsTopK			  *topk;
-	VsPgStorage		  *storage;
-	uint32_t		   count;
-	uint32_t		   pos;
+	const PrismTuple *candidates;
+	const uint32_t	 *order;
+	VsTopK			 *topk;
+	VsPgStorage		 *storage;
+	uint32_t		  count;
+	uint32_t		  pos;
 } RerankStreamState;
 
 static BlockNumber
@@ -585,15 +585,15 @@ rerank_stream_cb(
 
 static uint32_t
 pg_rerank_readstream(
-		VsStorage		  *self,
-		const float		  *query,
-		Dimension		   dim,
-		const VsTopKEntry *candidates,
-		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsStorage		 *self,
+		const float		 *query,
+		Dimension		  dim,
+		const PrismTuple *candidates,
+		uint32_t		  count,
+		uint32_t		  keep,
+		bool			  keep_ties,
+		uint32_t		 *out_indices,
+		Distance		 *out_distances)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
@@ -681,8 +681,8 @@ pg_rerank_readstream(
 	read_stream_end(stream);
 	ExecDropSingleTupleTableSlot(slot);
 
-	VsTopKEntry *entries = palloc(topk.cand_count * sizeof(VsTopKEntry));
-	uint32_t	 nresults;
+	PrismTuple *entries = palloc(topk.cand_count * sizeof(PrismTuple));
+	uint32_t	nresults;
 	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
 
 	if (keep_ties)

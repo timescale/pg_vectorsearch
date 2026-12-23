@@ -65,9 +65,9 @@ struct PrismCentroidScratch
 	 * + 2 memctx creates per query). The VsTopK is initialised once
 	 * at scratch_create with the worst-case k; select_topk_bounded
 	 * calls vs_topk_reset_to_k() to adjust between levels. */
-	VsTopK		 level_topk;
-	VsTopKEntry *entries_buf;
-	uint32_t	 entries_cap;
+	VsTopK		level_topk;
+	PrismTuple *entries_buf;
+	uint32_t	entries_cap;
 	/* Fastscan LUT used by the FASTSCAN centroid format. The LUT only
 	 * depends on the query (qstate->transformed), which is constant
 	 * for the entire centroid descent — so we build it once per query
@@ -163,7 +163,7 @@ prism_centroid_scratch_create(Dimension dim, uint32_t max_beam_width)
 	 * cannot be told apart make a level keep more than it asked for. */
 	vs_topk_init(&s->level_topk, winners_cap);
 	s->entries_cap = winners_cap * 2;
-	s->entries_buf = vs_alloc(s->entries_cap * sizeof(VsTopKEntry));
+	s->entries_buf = vs_alloc(s->entries_cap * sizeof(PrismTuple));
 
 	/* Fastscan LUT (worst-case hacc size for this dim). Allocated
 	 * once and reused for every centroid page scored in the
@@ -607,8 +607,8 @@ collect_winners(PrismCentroidScratch *scratch)
 		while (new_cap < topk->cand_count)
 			new_cap *= 2;
 		vs_free(scratch->entries_buf);
-		scratch->entries_buf = vs_memctx_alloc(
-				scratch->memctx, new_cap * sizeof(VsTopKEntry));
+		scratch->entries_buf =
+				vs_memctx_alloc(scratch->memctx, new_cap * sizeof(PrismTuple));
 		scratch->entries_cap = new_cap;
 	}
 
@@ -618,8 +618,8 @@ collect_winners(PrismCentroidScratch *scratch)
 
 	for (uint32_t i = 0; i < nresults; i++)
 	{
-		const VsTopKEntry *entry  = &scratch->entries_buf[i];
-		Candidate		  *winner = &scratch->winners[i];
+		const PrismTuple *entry	 = &scratch->entries_buf[i];
+		Candidate		 *winner = &scratch->winners[i];
 
 		winner->child_blkno = entry->payload;
 		ItemPointerSet(
