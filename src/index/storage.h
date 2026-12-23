@@ -115,15 +115,15 @@ typedef struct VsStorageOps
 	 * supported.
 	 */
 	uint32_t (*rerank)(
-			VsStorage		  *self,
-			const float		  *query,
-			Dimension		   dim,
-			const VsTopKEntry *candidates,
-			uint32_t		   count,
-			uint32_t		   keep,
-			bool			   keep_ties,
-			uint32_t		  *out_indices,
-			Distance		  *out_distances);
+			VsStorage		 *self,
+			const float		 *query,
+			Dimension		  dim,
+			const PrismTuple *candidates,
+			uint32_t		  count,
+			uint32_t		  keep,
+			bool			  keep_ties,
+			uint32_t		 *out_indices,
+			Distance		 *out_distances);
 } VsStorageOps;
 
 struct VsStorage
@@ -194,15 +194,15 @@ vs_storage_extend(VsStorage *s, uint32_t npages)
 
 static inline uint32_t
 vs_storage_rerank(
-		VsStorage		  *s,
-		const float		  *query,
-		Dimension		   dim,
-		const VsTopKEntry *candidates,
-		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsStorage		 *s,
+		const float		 *query,
+		Dimension		  dim,
+		const PrismTuple *candidates,
+		uint32_t		  count,
+		uint32_t		  keep,
+		bool			  keep_ties,
+		uint32_t		 *out_indices,
+		Distance		 *out_distances)
 {
 	return s->ops->rerank(
 			s,

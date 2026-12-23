@@ -349,15 +349,15 @@ prism_rescan(
  * Keep in step with those two. PRISM_QUERY_CAND_PER_K is the same constant
  * the allocator uses.
  *
- * This prices the state as initialized. extract_candidates doubles the
- * extraction arrays if a query admits more candidates than the sizing
- * allowed for, so a scan can exceed this budget; work_mem bounds what the
- * scan asks for, not the high-water mark of a pathological query.
+ * This prices the state as initialized. The candidate arrays grow if a
+ * query admits more candidates than the sizing allowed for, so a scan can
+ * exceed this budget; work_mem bounds what the scan asks for, not the
+ * high-water mark of a pathological query.
  */
-#define PRISM_TOP_K_BYTES_PER_ROW                                    \
-	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(VsTopKEntry) + \
-	 PRISM_QUERY_CAND_PER_K *                                        \
-			 (sizeof(VsTopKEntry) + sizeof(uint32_t) + sizeof(Distance)))
+#define PRISM_TOP_K_BYTES_PER_ROW                                   \
+	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(PrismTuple) + \
+	 PRISM_QUERY_CAND_PER_K *                                       \
+			 (sizeof(PrismTuple) + sizeof(uint32_t) + sizeof(Distance)))
 
 /*
  * Rows the top-k may be sized to, from work_mem.

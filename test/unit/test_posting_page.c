@@ -1912,8 +1912,8 @@ TEST(convert_refuses_fastscan_pages)
 static int
 cmp_candidate_id(const void *a, const void *b)
 {
-	uint64_t ia = ((const VsTopKEntry *)a)->id;
-	uint64_t ib = ((const VsTopKEntry *)b)->id;
+	uint64_t ia = ((const PrismTuple *)a)->id;
+	uint64_t ib = ((const PrismTuple *)b)->id;
 	return (ia > ib) - (ia < ib);
 }
 
@@ -1930,7 +1930,7 @@ scan_candidates(
 		BlockNumber		  head,
 		uint32_t		  k,
 		bool			  enable_fastscan,
-		VsTopKEntry		 *out)
+		PrismTuple		 *out)
 {
 	PrismPostingScan scan;
 	prism_posting_scan_init(
@@ -1953,8 +1953,8 @@ scan_candidates(
 	uint32_t n = topk.cand_count;
 	if (out != NULL)
 	{
-		memcpy(out, topk.candidates, n * sizeof(VsTopKEntry));
-		qsort(out, n, sizeof(VsTopKEntry), cmp_candidate_id);
+		memcpy(out, topk.candidates, n * sizeof(PrismTuple));
+		qsort(out, n, sizeof(PrismTuple), cmp_candidate_id);
 	}
 	vs_topk_cleanup(&topk);
 	prism_posting_scan_cleanup(&scan);
@@ -2045,7 +2045,7 @@ TEST(scan_scores_fastscan_page)
 	RaBitQQueryState qstate;
 	setup_query_state(&qstate, params, centroid, dim);
 
-	VsTopKEntry *got = vs_alloc(nvecs * sizeof(VsTopKEntry));
+	PrismTuple *got = vs_alloc(nvecs * sizeof(PrismTuple));
 	ASSERT_EQ(
 			nvecs,
 			scan_candidates(&st, params, &qstate, dim, head, nvecs, true, got),
@@ -2196,7 +2196,7 @@ TEST(scan_scores_mixed_chain)
 	setup_query_state(&qstate, params, centroid, dim);
 
 	/* Reference: each list on its own. Ids sort AoS first, then fastscan. */
-	VsTopKEntry *ref = vs_alloc(n * sizeof(VsTopKEntry));
+	PrismTuple *ref = vs_alloc(n * sizeof(PrismTuple));
 	ASSERT_EQ(
 			naos,
 			scan_candidates(&st, params, &qstate, dim, aos_head, n, true, ref),
@@ -2215,7 +2215,7 @@ TEST(scan_scores_mixed_chain)
 			"the AoS list is a single page");
 	aos_op->next_blkno = fs_head;
 
-	VsTopKEntry *got = vs_alloc(n * sizeof(VsTopKEntry));
+	PrismTuple *got = vs_alloc(n * sizeof(PrismTuple));
 	ASSERT_EQ(
 			n,
 			scan_candidates(&st, params, &qstate, dim, aos_head, n, true, got),
@@ -2278,8 +2278,8 @@ scan_estimates_from(
 	prism_posting_scan_cluster(&scan, &topk);
 	prism_posting_scan_end_cluster(&scan);
 
-	VsTopKEntry *res = vs_alloc((size_t)topk.cand_count * sizeof(*res));
-	uint32_t	 nres;
+	PrismTuple *res = vs_alloc((size_t)topk.cand_count * sizeof(*res));
+	uint32_t	nres;
 	vs_topk_extract_sorted(&topk, res, &nres);
 	for (uint32_t i = 0; i < n; i++)
 		est_by_vid[i] = NAN;

@@ -27,7 +27,7 @@
  *   vs_topk_insert(&topk, distance, error, id);
  *   // ... more inserts ...
  *
- *   VsTopKEntry *results = vs_alloc(topk.cand_count * sizeof(...));
+ *   PrismTuple *results = vs_alloc(topk.cand_count * sizeof(...));
  *   uint32_t count;
  *   vs_topk_extract_sorted(&topk, results, &count);
  *   vs_topk_cleanup(&topk);
@@ -43,16 +43,21 @@
 #include "core/types.h"
 
 /* ----------------------------------------------------------------
- * Top-K entry
+ * Tuple
+ *
+ * What a scan passes from one step to the next. Scoring makes one for each
+ * vector it keeps, with its id and an estimated distance to the query that
+ * can be off by up to error. Reranking sets the exact distance, which has
+ * an error of zero.
  * ---------------------------------------------------------------- */
-typedef struct VsTopKEntry
+typedef struct PrismTuple
 {
-	Distance distance; /* estimated distance */
+	Distance distance; /* estimated distance, exact when error is 0 */
 	Distance error;	   /* symmetric error margin (>= 0) */
 	uint64_t id;	   /* encoded TID or generic identifier */
 	uint32_t src;	   /* diagnostic: source rank stamped at insert */
 	uint32_t payload;  /* caller's data, carried with the entry */
-} VsTopKEntry;
+} PrismTuple;
 
 /* ----------------------------------------------------------------
  * Top-K collection
@@ -62,15 +67,15 @@ typedef struct VsTopKEntry
  * ---------------------------------------------------------------- */
 typedef struct VsTopK
 {
-	Distance	*ub_heap;		/* binary max-heap of K upper bounds */
-	uint64_t	*ub_ids;		/* parallel array: ID for each heap entry */
-	uint32_t	 ub_count;		/* entries in threshold heap (<= k) */
-	uint32_t	 k;				/* target K */
-	uint32_t	 k_capacity;	/* allocated ub_heap/ub_ids capacity */
-	VsTopKEntry *candidates;	/* growable candidate buffer */
-	uint32_t	 cand_count;	/* buffered candidates */
-	uint32_t	 cand_capacity; /* allocated capacity */
-	uint32_t	 cur_src;		/* diagnostic: rank stamped onto inserts */
+	Distance   *ub_heap;	   /* binary max-heap of K upper bounds */
+	uint64_t   *ub_ids;		   /* parallel array: ID for each heap entry */
+	uint32_t	ub_count;	   /* entries in threshold heap (<= k) */
+	uint32_t	k;			   /* target K */
+	uint32_t	k_capacity;	   /* allocated ub_heap/ub_ids capacity */
+	PrismTuple *candidates;	   /* growable candidate buffer */
+	uint32_t	cand_count;	   /* buffered candidates */
+	uint32_t	cand_capacity; /* allocated capacity */
+	uint32_t	cur_src;	   /* diagnostic: rank stamped onto inserts */
 	/* Entries the threshold heap has taken in, appended or in place of a
 	 * worse one. Only differences mean anything: it wraps and is never
 	 * reset. */
@@ -206,9 +211,35 @@ vs_topk_threshold(const VsTopK *topk)
  * vs_topk_cleanup() when done with the results.
  */
 void vs_topk_extract_sorted_capped(
-		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out, uint32_t cap);
-void vs_topk_extract_sorted(
-		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out);
+		VsTopK *topk, PrismTuple *results, uint32_t *count_out, uint32_t cap);
+void
+vs_topk_extract_sorted(VsTopK *topk, PrismTuple *results, uint32_t *count_out);
+
+/*
+ * Keep rows whose lower bound is within the final threshold. Return the
+ * compacted buffer and set *count_out to its new row count. The caller
+ * may reorder the returned rows. They stay valid until the collection is
+ * reset or cleaned up, and nothing may be inserted in between.
+ */
+PrismTuple *vs_topk_survivors(VsTopK *topk, uint32_t *count_out);
+
+/*
+ * Sort the `want` nearest of entries[0, n) to the front, nearest first and
+ * equal distances by id. The others follow in no order. Of the entries
+ * tied at the cut, those with the smallest ids make it to the front.
+ * Returns how many were sorted, which is n when there are fewer than
+ * `want`.
+ */
+uint32_t
+vs_topk_tuples_sort_nearest(PrismTuple *entries, uint32_t n, uint32_t want);
+
+/*
+ * Move the `want` nearest of n entries to the front. Neither part is
+ * put in order, and which of the entries tied at the cut make it to
+ * the front is not defined.
+ */
+void
+vs_topk_tuples_select_nearest(PrismTuple *entries, uint32_t n, uint32_t want);
 
 /*
  * Rows to return from a distance-sorted result when the caller breaks
@@ -219,10 +250,10 @@ void vs_topk_extract_sorted(
  * ordering part of a run decides nothing. Returns n when the run
  * reaches the end, or keep when nothing ties.
  */
-uint32_t vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep);
+uint32_t vs_topk_ties_at(const PrismTuple *sorted, uint32_t n, uint32_t keep);
 
 /* As above, but skips the duplicate-id pass; ids must be unique. */
 void vs_topk_extract_sorted_unique(
-		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out);
+		VsTopK *topk, PrismTuple *results, uint32_t *count_out);
 
 #endif /* VS_TOPK_H */

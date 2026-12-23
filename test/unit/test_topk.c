@@ -14,6 +14,7 @@
  */
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "algo/topk.h"
@@ -170,8 +171,8 @@ TEST(topk_insert_prunes_bad_candidates)
 	/* lower_bound=10 >= threshold=3 → pruned */
 	vs_topk_insert(&topk, 10.0f, 0.0f, 99);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	/* Should only have the first 3 entries */
@@ -194,8 +195,8 @@ TEST(topk_extract_sorted_ascending)
 	vs_topk_insert(&topk, 3.0f, 0.0f, 3);
 	vs_topk_insert(&topk, 7.0f, 0.0f, 7);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	ASSERT_EQ(5, count, "should extract 5 entries");
@@ -231,8 +232,8 @@ TEST(topk_extract_resets)
 	vs_topk_insert(&topk, 1.0f, 0.0f, 1);
 	vs_topk_insert(&topk, 2.0f, 0.0f, 2);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 	ASSERT_EQ(2, count, "should extract 2");
 
@@ -261,8 +262,8 @@ TEST(topk_brute_force_validation)
 		vs_topk_insert(&topk, all_dists[i], 0.0f, i);
 	}
 
-	VsTopKEntry *results = vs_alloc(topk.cand_count * sizeof(*results));
-	uint32_t	 count;
+	PrismTuple *results = vs_alloc(topk.cand_count * sizeof(*results));
+	uint32_t	count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	/* With zero error, threshold pruning eliminates candidates
@@ -342,8 +343,8 @@ TEST(topk_keeps_high_error_candidates)
 	 * This candidate might be the closest! */
 	vs_topk_insert(&topk, 10.0f, 9.0f, 3);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	/* All three should be kept (high-error entry not evicted) */
@@ -371,8 +372,8 @@ TEST(topk_buffers_more_than_k)
 
 	/* threshold = 9.0 (Kth-smallest ub from {8,9})
 	 * Entry 3: lb=4 < 9 → kept */
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	ASSERT_TRUE(
@@ -390,8 +391,8 @@ TEST(topk_error_preserved_in_extract)
 	vs_topk_insert(&topk, 4.0f, 1.0f, 2);
 	vs_topk_insert(&topk, 6.0f, 0.1f, 3);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 	ASSERT_EQ(3, count, "should extract 3");
 
@@ -420,8 +421,8 @@ TEST(topk_filters_stale_candidates)
 	/* threshold ub_heap now {1.0, 0.5} → root=1.0 */
 
 	/* Entry id=2 (lb=2) >= final threshold=1.0 → stale, filtered */
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	ASSERT_EQ(2, count, "stale entry should be filtered");
@@ -433,6 +434,15 @@ TEST(topk_filters_stale_candidates)
 			has_2 = true;
 	}
 	ASSERT_FALSE(has_2, "id=2 (lb=2 >= threshold=1) should be filtered");
+	ASSERT_EQ(
+			3, topk.cand_count, "sorted extraction leaves the buffer intact");
+
+	PrismTuple *rows = vs_topk_survivors(&topk, &count);
+	ASSERT_TRUE(rows == topk.candidates, "survivors reuse the buffer");
+	ASSERT_EQ(2, count, "keep the row on the threshold");
+	ASSERT_EQ(count, topk.cand_count, "the buffer holds only survivors");
+	ASSERT_EQ(1, rows[0].id, "first survivor stays in place");
+	ASSERT_EQ(3, rows[1].id, "last survivor replaces the stale row");
 	vs_topk_cleanup(&topk);
 }
 
@@ -461,8 +471,8 @@ TEST(topk_k_equals_one)
 
 	vs_topk_insert(&topk, 20.0f, 0.0f, 20);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	/* id=10 (lb=10 >= threshold=5) should be filtered.
@@ -481,8 +491,8 @@ TEST(topk_all_equal_distances)
 	for (uint32_t i = 0; i < 10; i++)
 		vs_topk_insert(&topk, 42.0f, 0.0f, i);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	/* With zero error every entry has lb = ub = 42, so once the heap
@@ -510,7 +520,7 @@ TEST(topk_ties_at_extends_through_the_run)
 {
 	/* keep = 2 lands inside the run of 3.0s, so all of it is kept:
 	 * ordering part of a run on another column decides nothing. */
-	VsTopKEntry e[6] = {
+	PrismTuple e[6] = {
 			{.distance = 1.0f},
 			{.distance = 3.0f},
 			{.distance = 3.0f},
@@ -528,7 +538,7 @@ TEST(topk_ties_at_extends_through_the_run)
 
 TEST(topk_ties_at_edges)
 {
-	VsTopKEntry e[3] = {
+	PrismTuple e[3] = {
 			{.distance = 2.0f},
 			{.distance = 2.0f},
 			{.distance = 2.0f},
@@ -552,8 +562,8 @@ TEST(topk_keep_ties_retains_the_boundary_run)
 	for (uint32_t i = 0; i < 10; i++)
 		vs_topk_insert(&topk, 42.0f, 0.0f, i);
 
-	VsTopKEntry results[32];
-	uint32_t	count;
+	PrismTuple results[32];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 
 	ASSERT_EQ(10, count, "the run level with the threshold is kept whole");
@@ -635,8 +645,8 @@ TEST(topk_extract_empty)
 	VsTopK topk;
 	vs_topk_init(&topk, 3);
 
-	VsTopKEntry results[1];
-	uint32_t	count;
+	PrismTuple results[1];
+	uint32_t   count;
 	vs_topk_extract_sorted(&topk, results, &count);
 	ASSERT_EQ(0, count, "empty extraction should return 0");
 	vs_topk_cleanup(&topk);
@@ -858,8 +868,8 @@ TEST(topk_extract_capped_adversarial)
 				vs_topk_insert(&topk, d, 1000.0f, (uint64_t)(i % 250) + 1);
 			}
 
-			VsTopKEntry *res = vs_alloc(topk.cand_count * sizeof(VsTopKEntry));
-			uint32_t	 out;
+			PrismTuple *res = vs_alloc(topk.cand_count * sizeof(PrismTuple));
+			uint32_t	out;
 			vs_topk_extract_sorted_capped(&topk, res, &out, caps[c]);
 
 			uint32_t expect = caps[c] < 250 ? caps[c] : 250;
@@ -889,7 +899,7 @@ insert_replicated(VsTopK *topk, uint32_t n)
 TEST(topk_extract_reuses_dedup_set)
 {
 	const uint32_t sizes[] = {400, 40, 400, 6, 200};
-	VsTopKEntry	   res[400];
+	PrismTuple	   res[400];
 	VsTopK		   topk;
 
 	vs_topk_init(&topk, 400);
@@ -922,7 +932,7 @@ TEST(topk_extract_reuses_dedup_set)
 TEST(topk_extract_grows_dedup_set_once)
 {
 	const uint32_t sizes[] = {40, 400, 40, 400};
-	VsTopKEntry	   res[400];
+	PrismTuple	   res[400];
 	VsTopK		   topk;
 	size_t		   allocated[4];
 
@@ -947,4 +957,145 @@ TEST(topk_extract_grows_dedup_set_once)
 	ASSERT_EQ(allocated[1], allocated[3], "the same size does not grow it");
 
 	vs_topk_cleanup(&topk);
+}
+
+/*
+ * Selecting the nearest of many entries.
+ * `distinct` is how many different distances the entries have, so a
+ * small number makes long runs of equal distances.
+ */
+static void
+select_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
+{
+	enum
+	{
+		N = 5000
+	};
+
+	PrismTuple *entries = vs_alloc(N * sizeof(PrismTuple));
+	uint32_t	state	= 12345;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		state	   = state * 1664525u + 1013904223u;
+		entries[i] = (PrismTuple){
+				.id		  = i + 1,
+				.distance = (Distance)((state >> 8) % distinct),
+		};
+	}
+
+	vs_topk_tuples_select_nearest(entries, N, want);
+
+	Distance farthest_front = -INFINITY;
+	Distance nearest_back	= INFINITY;
+	uint64_t id_sum			= 0;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		Distance d = entries[i].distance;
+
+		if (i < want && d > farthest_front)
+			farthest_front = d;
+		if (i >= want && d < nearest_back)
+			nearest_back = d;
+		id_sum += entries[i].id;
+	}
+	ASSERT_TRUE(
+			farthest_front <= nearest_back,
+			"the front holds the nearest entries");
+	ASSERT_EQ((uint64_t)N * (N + 1) / 2, id_sum, "no entry lost or doubled");
+
+	vs_free(entries);
+}
+
+TEST(topk_select_nearest_of_many)
+{
+	select_nearest_of_many(result, 1, 1000000);
+	select_nearest_of_many(result, 600, 1000000);
+	select_nearest_of_many(result, 2500, 1000000);
+	select_nearest_of_many(result, 4400, 1000000);
+	select_nearest_of_many(result, 4999, 1000000);
+}
+
+TEST(topk_select_nearest_with_equal_distances)
+{
+	select_nearest_of_many(result, 600, 7);
+	select_nearest_of_many(result, 2500, 2);
+	select_nearest_of_many(result, 4400, 1);
+}
+
+/*
+ * Sorting the nearest of entries that tie at the cut. Ids are scattered
+ * over the array, so the front must match a full sort by distance and
+ * then id, and not merely hold entries at the right distances.
+ */
+static int
+cmp_entries_by_distance_then_id(const void *a, const void *b)
+{
+	const PrismTuple *ea = (const PrismTuple *)a;
+	const PrismTuple *eb = (const PrismTuple *)b;
+
+	if (ea->distance != eb->distance)
+		return ea->distance < eb->distance ? -1 : 1;
+	return (ea->id > eb->id) - (ea->id < eb->id);
+}
+
+static void
+sort_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
+{
+	enum
+	{
+		N = 5000
+	};
+
+	PrismTuple *entries	 = vs_alloc(N * sizeof(PrismTuple));
+	PrismTuple *expected = vs_alloc(N * sizeof(PrismTuple));
+	uint32_t	state	 = 12345;
+
+	for (uint32_t i = 0; i < N; i++)
+	{
+		state	   = state * 1664525u + 1013904223u;
+		entries[i] = (PrismTuple){
+				.id		  = (i * 2503u) % N + 1,
+				.distance = (Distance)((state >> 8) % distinct),
+		};
+	}
+	memcpy(expected, entries, N * sizeof(PrismTuple));
+	qsort(expected, N, sizeof(PrismTuple), cmp_entries_by_distance_then_id);
+
+	uint32_t nsorted = vs_topk_tuples_sort_nearest(entries, N, want);
+	uint32_t nwrong	 = 0;
+	uint64_t id_sum	 = 0;
+	uint32_t nexpect = want < N ? want : N;
+
+	for (uint32_t i = 0; i < nsorted && i < nexpect; i++)
+		if (entries[i].id != expected[i].id ||
+			entries[i].distance != expected[i].distance)
+			nwrong++;
+	for (uint32_t i = 0; i < N; i++)
+		id_sum += entries[i].id;
+
+	ASSERT_EQ(nexpect, nsorted, "sorts as many as wanted");
+	ASSERT_EQ(0, nwrong, "the front is the nearest, ties by id");
+	ASSERT_EQ((uint64_t)N * (N + 1) / 2, id_sum, "no entry lost or doubled");
+
+	vs_free(expected);
+	vs_free(entries);
+}
+
+TEST(topk_sort_nearest_settles_cut_ties_by_id)
+{
+	sort_nearest_of_many(result, 600, 7);
+	sort_nearest_of_many(result, 2500, 2);
+	sort_nearest_of_many(result, 4400, 1);
+	sort_nearest_of_many(result, 1, 3);
+	sort_nearest_of_many(result, 4999, 3);
+}
+
+TEST(topk_sort_nearest_without_ties)
+{
+	sort_nearest_of_many(result, 600, 1000000);
+	sort_nearest_of_many(result, 5000, 1000000);
+	sort_nearest_of_many(result, 6000, 7);
+	sort_nearest_of_many(result, 0, 7);
 }

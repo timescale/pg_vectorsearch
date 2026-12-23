@@ -137,15 +137,15 @@ aps_extend(VsStorage *self, uint32_t npages)
 
 static uint32_t
 aps_rerank(
-		VsStorage		  *self,
-		const float		  *query,
-		Dimension		   dim,
-		const VsTopKEntry *candidates,
-		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsStorage		 *self,
+		const float		 *query,
+		Dimension		  dim,
+		const PrismTuple *candidates,
+		uint32_t		  count,
+		uint32_t		  keep,
+		bool			  keep_ties,
+		uint32_t		 *out_indices,
+		Distance		 *out_distances)
 {
 	ArrayPageStorage *s = (ArrayPageStorage *)self;
 
@@ -190,7 +190,7 @@ aps_rerank(
 		while (s->rerank_cap < s->rerank_topk.cand_count)
 			s->rerank_cap *= 2;
 		s->rerank_entries = vs_memctx_alloc(
-				s->memctx, (size_t)s->rerank_cap * sizeof(VsTopKEntry));
+				s->memctx, (size_t)s->rerank_cap * sizeof(PrismTuple));
 	}
 
 	/* The capped extract narrows with a quickselect instead of sorting
@@ -855,7 +855,7 @@ prism_index_build(
 		uint32_t rerank_cap				 = 256;
 		vs_topk_init(&idx->posting_storage.rerank_topk, rerank_cap);
 		idx->posting_storage.rerank_entries = vs_alloc(
-				rerank_cap * sizeof(VsTopKEntry));
+				rerank_cap * sizeof(PrismTuple));
 		idx->posting_storage.rerank_cap = rerank_cap;
 
 		return idx;
@@ -1056,7 +1056,7 @@ prism_index_build(
 	uint32_t rerank_cap = 256;
 	vs_topk_init(&idx->posting_storage.rerank_topk, rerank_cap);
 	idx->posting_storage.rerank_entries = vs_alloc(
-			rerank_cap * sizeof(VsTopKEntry));
+			rerank_cap * sizeof(PrismTuple));
 	idx->posting_storage.rerank_cap = rerank_cap;
 
 	return idx;

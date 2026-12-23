@@ -1334,6 +1334,8 @@ TEST(query_begin_refuses_flat_index)
 			prism_query_ctx_begin(
 					qctx, vecs, k, nlist, VS_DISTANCE_MODE_ASYMMETRIC, true),
 			"begin says no");
+	/* A caller can end the query all the same. */
+	prism_query_ctx_end(qctx);
 
 	prism_query_ctx_destroy(qctx);
 	prism_index_destroy(idx);
@@ -2676,10 +2678,10 @@ TEST(storage_rerank_clamps_tied_survivors)
 
 	/* The non-zero error makes the rerank recompute exact distances
 	 * from the stored vectors. */
-	uint32_t	ncand = 4;
-	VsTopKEntry candidates[4];
+	uint32_t   ncand = 4;
+	PrismTuple candidates[4];
 	for (uint32_t i = 0; i < ncand; i++)
-		candidates[i] = (VsTopKEntry){
+		candidates[i] = (PrismTuple){
 				.distance = 0.0f,
 				.error	  = 1.0f,
 				.id		  = (uint64_t)i << 16,
@@ -2754,9 +2756,9 @@ TEST(storage_rerank_grows_tied_scratch)
 	float query[8] = {0};
 
 	/* Worst first, ties, then best, so every tie is admitted. */
-	VsTopKEntry *candidates = vs_alloc((size_t)ncand * sizeof(VsTopKEntry));
+	PrismTuple *candidates = vs_alloc((size_t)ncand * sizeof(PrismTuple));
 	for (uint32_t i = 0; i < ncand; i++)
-		candidates[i] = (VsTopKEntry){
+		candidates[i] = (PrismTuple){
 				.distance = 0.0f,
 				.error	  = 1.0f,
 				.id		  = (uint64_t)i << 16,
@@ -2792,15 +2794,15 @@ TEST(storage_rerank_grows_tied_scratch)
  * for any storage whose extraction keeps ties past the k-th distance. */
 static uint32_t
 stub_rerank_returns_extra(
-		VsStorage		  *self,
-		const float		  *query,
-		Dimension		   dim,
-		const VsTopKEntry *candidates,
-		uint32_t		   count,
-		uint32_t		   keep,
-		bool			   keep_ties,
-		uint32_t		  *out_indices,
-		Distance		  *out_distances)
+		VsStorage		 *self,
+		const float		 *query,
+		Dimension		  dim,
+		const PrismTuple *candidates,
+		uint32_t		  count,
+		uint32_t		  keep,
+		bool			  keep_ties,
+		uint32_t		 *out_indices,
+		Distance		 *out_distances)
 {
 	uint32_t n = keep + 3 < count ? keep + 3 : count;
 

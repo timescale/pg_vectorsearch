@@ -28,6 +28,7 @@
 #include "index/centroid_search.h"
 #include "index/index_base.h"
 #include "index/posting_scan.h"
+#include "index/stage_shortlisting.h"
 
 /* ----------------------------------------------------------------
  * Query statistics
@@ -58,8 +59,7 @@ typedef struct PrismQueryStats
  *
  * The error-bound gate admits more candidates than the top-k returns, so
  * the extraction buffer and its two ordering arrays are sized to a
- * multiple of max_k. extract_candidates grows them further if a query
- * turns out to admit more.
+ * multiple of max_k. They grow if a query turns out to admit more.
  *
  * The scan's work_mem budget prices a row from this (see
  * PRISM_TOP_K_BYTES_PER_ROW in src/pg/scan.c), so the two must agree.
@@ -110,7 +110,8 @@ typedef struct PrismQueryState
 	PrismCentroidScratch *centroid_scratch;
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
-	VsTopKEntry			 *candidates;
+	PrismShortlisting	  shortlisting;
+	PrismTuple			 *candidates;
 	uint32_t			  cand_cap;
 	uint32_t			  ncandidates;
 

@@ -279,8 +279,8 @@ ub_insert(VsTopK *topk, Distance ub, uint64_t id, bool track)
 static int
 cmp_by_distance(const void *a, const void *b)
 {
-	const VsTopKEntry *ea = (const VsTopKEntry *)a;
-	const VsTopKEntry *eb = (const VsTopKEntry *)b;
+	const PrismTuple *ea = (const PrismTuple *)a;
+	const PrismTuple *eb = (const PrismTuple *)b;
 	if (ea->distance < eb->distance)
 		return -1;
 	if (ea->distance > eb->distance)
@@ -305,9 +305,8 @@ vs_topk_init(VsTopK *topk, uint32_t k)
 	uint32_t cap = k * 2;
 	if (cap < VS_TOPK_INITIAL_CAP_MIN)
 		cap = VS_TOPK_INITIAL_CAP_MIN;
-	topk->candidates =
-			vs_memctx_alloc(topk->memctx, cap * sizeof(VsTopKEntry));
-	topk->cand_count	= 0;
+	topk->candidates = vs_memctx_alloc(topk->memctx, cap * sizeof(PrismTuple));
+	topk->cand_count = 0;
 	topk->cand_capacity = cap;
 	/* Stamped onto every insert; only the query scan ever sets it. */
 	topk->cur_src	  = 0;
@@ -395,7 +394,7 @@ vs_topk_reset_to_k(VsTopK *topk, uint32_t k)
 		topk->ub_heap = vs_memctx_alloc(topk->memctx, k * sizeof(Distance));
 		topk->ub_ids  = vs_memctx_alloc(topk->memctx, k * sizeof(uint64_t));
 		topk->candidates =
-				vs_memctx_alloc(topk->memctx, cand_cap * sizeof(VsTopKEntry));
+				vs_memctx_alloc(topk->memctx, cand_cap * sizeof(PrismTuple));
 		topk->cand_capacity = cand_cap;
 		topk->k_capacity	= k;
 		topk->map_ids		= NULL;
@@ -464,17 +463,17 @@ vs_topk_insert_unique_payload(
 	/* Grow candidate buffer if needed (old buffer freed with memctx) */
 	if (topk->cand_count == topk->cand_capacity)
 	{
-		uint32_t	 new_cap = topk->cand_capacity * 2;
-		VsTopKEntry *new_buf =
-				vs_memctx_alloc(topk->memctx, new_cap * sizeof(VsTopKEntry));
+		uint32_t	new_cap = topk->cand_capacity * 2;
+		PrismTuple *new_buf =
+				vs_memctx_alloc(topk->memctx, new_cap * sizeof(PrismTuple));
 		memcpy(new_buf,
 			   topk->candidates,
-			   topk->cand_count * sizeof(VsTopKEntry));
+			   topk->cand_count * sizeof(PrismTuple));
 		topk->candidates	= new_buf;
 		topk->cand_capacity = new_cap;
 	}
 
-	topk->candidates[topk->cand_count++] = (VsTopKEntry){
+	topk->candidates[topk->cand_count++] = (PrismTuple){
 			.distance = distance,
 			.error	  = error,
 			.id		  = id,
@@ -538,18 +537,18 @@ append:
 	/* Grow candidate buffer if needed (old buffer freed with memctx) */
 	if (topk->cand_count == topk->cand_capacity)
 	{
-		uint32_t	 new_cap = topk->cand_capacity * 2;
-		VsTopKEntry *new_buf =
-				vs_memctx_alloc(topk->memctx, new_cap * sizeof(VsTopKEntry));
+		uint32_t	new_cap = topk->cand_capacity * 2;
+		PrismTuple *new_buf =
+				vs_memctx_alloc(topk->memctx, new_cap * sizeof(PrismTuple));
 		memcpy(new_buf,
 			   topk->candidates,
-			   topk->cand_count * sizeof(VsTopKEntry));
+			   topk->cand_count * sizeof(PrismTuple));
 		topk->candidates	= new_buf;
 		topk->cand_capacity = new_cap;
 	}
 
 	/* Append to candidate buffer */
-	topk->candidates[topk->cand_count++] = (VsTopKEntry){
+	topk->candidates[topk->cand_count++] = (PrismTuple){
 			.distance = distance,
 			.error	  = error,
 			.id		  = id,
@@ -566,7 +565,7 @@ append:
  */
 static uint32_t
 dedup_sorted_prefix(
-		VsTopK *topk, VsTopKEntry *results, uint32_t n, uint32_t cap)
+		VsTopK *topk, PrismTuple *results, uint32_t n, uint32_t cap)
 {
 	if (n <= 1)
 		return n;
@@ -597,30 +596,51 @@ dedup_sorted_prefix(
 	return w;
 }
 
+/* Whether a comes before b by distance. At equal distance neither does,
+ * or the one with the smaller id if ties_by_id is set. */
+static inline bool
+entry_before(const PrismTuple *a, const PrismTuple *b, bool ties_by_id)
+{
+	if (a->distance != b->distance)
+		return a->distance < b->distance;
+	return ties_by_id && a->id < b->id;
+}
+
 /*
- * Partially order `results` so the `want` smallest-distance entries
- * occupy the front (in arbitrary order within each side). Iterative
- * Hoare quickselect with median-of-three pivots: expected O(n), no
- * recursion, no external randomness.
+ * Partially order `results` so the `want` nearest entries occupy the
+ * front (in arbitrary order within each side). Iterative Hoare
+ * quickselect with median-of-three pivots: expected O(n), no recursion,
+ * no external randomness.
+ *
+ * Inlined, so that a caller that does not care about ties pays nothing
+ * for them.
  */
-static void
-quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
+static inline __attribute__((always_inline)) void
+quickselect(PrismTuple *results, uint32_t n, uint32_t want, bool ties_by_id)
 {
 	uint32_t lo = 0, hi = n;
 
 	while (hi - lo > 1 && want > lo && want < hi)
 	{
-		uint32_t mid = lo + (hi - lo) / 2;
-		Distance a	 = results[lo].distance;
-		Distance b	 = results[mid].distance;
-		Distance c	 = results[hi - 1].distance;
-		Distance pivot;
-		if ((a <= b && b <= c) || (c <= b && b <= a))
-			pivot = b;
-		else if ((b <= a && a <= c) || (c <= a && a <= b))
-			pivot = a;
-		else
-			pivot = c;
+		const PrismTuple *a = &results[lo];
+		const PrismTuple *b = &results[lo + (hi - lo) / 2];
+		const PrismTuple *c = &results[hi - 1];
+		const PrismTuple *t;
+
+		/* Order a and b, then the median is c clamped between them. */
+		if (entry_before(b, a, ties_by_id))
+		{
+			t = a;
+			a = b;
+			b = t;
+		}
+		if (entry_before(c, a, ties_by_id))
+			c = a;
+		else if (entry_before(b, c, ties_by_id))
+			c = b;
+
+		/* A copy, since the entries move */
+		PrismTuple pivot = *c;
 
 		/* The median-of-three pivot exists in the range, so each scan
 		 * has a stopper; the explicit bounds checks make that local
@@ -629,15 +649,15 @@ quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
 		uint32_t i = lo, j = hi - 1;
 		while (i <= j)
 		{
-			while (i < hi - 1 && results[i].distance < pivot)
+			while (i < hi - 1 && entry_before(&results[i], &pivot, ties_by_id))
 				i++;
-			while (j > lo && results[j].distance > pivot)
+			while (j > lo && entry_before(&pivot, &results[j], ties_by_id))
 				j--;
 			if (i <= j)
 			{
-				VsTopKEntry tmp = results[i];
-				results[i]		= results[j];
-				results[j]		= tmp;
+				PrismTuple tmp = results[i];
+				results[i]	   = results[j];
+				results[j]	   = tmp;
 				i++;
 				if (j == 0)
 					break;
@@ -659,9 +679,30 @@ quickselect_by_distance(VsTopKEntry *results, uint32_t n, uint32_t want)
  * Extract sorted
  * ---------------------------------------------------------------- */
 
+/* The destination may be the candidate buffer itself. */
+static inline uint32_t
+copy_survivors(const VsTopK *topk, PrismTuple *results)
+{
+	Distance threshold = vs_topk_threshold(topk);
+	uint32_t out	   = 0;
+
+	for (uint32_t i = 0; i < topk->cand_count; i++)
+	{
+		const PrismTuple *entry = &topk->candidates[i];
+
+		if (entry->distance - entry->error <= threshold)
+		{
+			if (&results[out] != entry)
+				results[out] = *entry;
+			out++;
+		}
+	}
+	return out;
+}
+
 /* The uncapped form of vs_topk_extract_sorted_capped. */
 void
-vs_topk_extract_sorted(VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
+vs_topk_extract_sorted(VsTopK *topk, PrismTuple *results, uint32_t *count_out)
 {
 	vs_topk_extract_sorted_capped(topk, results, count_out, 0);
 }
@@ -681,33 +722,62 @@ vs_topk_extract_sorted(VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
  */
 void
 vs_topk_extract_sorted_capped(
-		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out, uint32_t cap)
+		VsTopK *topk, PrismTuple *results, uint32_t *count_out, uint32_t cap)
 {
-	Distance threshold = vs_topk_threshold(topk);
-
-	uint32_t out = 0;
-	for (uint32_t i = 0; i < topk->cand_count; i++)
-	{
-		Distance lb = topk->candidates[i].distance - topk->candidates[i].error;
-		if (lb <= threshold)
-			results[out++] = topk->candidates[i];
-	}
-
+	uint32_t out = copy_survivors(topk, results);
 	uint32_t sel = out;
 	if (cap > 0 && out > cap * 3)
 	{
 		sel = cap * 3;
-		quickselect_by_distance(results, out, sel);
+		quickselect(results, out, sel, false);
 	}
 
 	if (sel > 1)
-		qsort(results, sel, sizeof(VsTopKEntry), cmp_by_distance);
+		qsort(results, sel, sizeof(PrismTuple), cmp_by_distance);
 
 	*count_out = dedup_sorted_prefix(topk, results, sel, cap);
 }
 
+/* Compact in place so the candidate store can reuse the buffer. */
+PrismTuple *
+vs_topk_survivors(VsTopK *topk, uint32_t *count_out)
+{
+	topk->cand_count = copy_survivors(topk, topk->candidates);
+	*count_out		 = topk->cand_count;
+	return topk->candidates;
+}
+
+static int
+cmp_by_distance_then_id(const void *a, const void *b)
+{
+	const PrismTuple *ea = (const PrismTuple *)a;
+	const PrismTuple *eb = (const PrismTuple *)b;
+
+	return (int)entry_before(eb, ea, true) - (int)entry_before(ea, eb, true);
+}
+
+void
+vs_topk_tuples_select_nearest(PrismTuple *entries, uint32_t n, uint32_t want)
+{
+	if (want < n)
+		quickselect(entries, n, want, false);
+}
+
 uint32_t
-vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep)
+vs_topk_tuples_sort_nearest(PrismTuple *entries, uint32_t n, uint32_t want)
+{
+	if (want > n)
+		want = n;
+	if (want < n)
+		quickselect(entries, n, want, true);
+
+	if (want > 1)
+		qsort(entries, want, sizeof(PrismTuple), cmp_by_distance_then_id);
+	return want;
+}
+
+uint32_t
+vs_topk_ties_at(const PrismTuple *sorted, uint32_t n, uint32_t keep)
 {
 	if (keep == 0 || keep >= n)
 		return n;
@@ -729,22 +799,13 @@ vs_topk_ties_at(const VsTopKEntry *sorted, uint32_t n, uint32_t keep)
  */
 void
 vs_topk_extract_sorted_unique(
-		VsTopK *topk, VsTopKEntry *results, uint32_t *count_out)
+		VsTopK *topk, PrismTuple *results, uint32_t *count_out)
 {
-	Distance threshold = vs_topk_threshold(topk);
-
-	/* Filter stale candidates and copy survivors to results */
-	uint32_t out = 0;
-	for (uint32_t i = 0; i < topk->cand_count; i++)
-	{
-		Distance lb = topk->candidates[i].distance - topk->candidates[i].error;
-		if (lb <= threshold)
-			results[out++] = topk->candidates[i];
-	}
+	uint32_t out = copy_survivors(topk, results);
 
 	/* Sort by distance ascending */
 	if (out > 1)
-		qsort(results, out, sizeof(VsTopKEntry), cmp_by_distance);
+		qsort(results, out, sizeof(PrismTuple), cmp_by_distance);
 
 	*count_out = out;
 }

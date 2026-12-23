@@ -146,7 +146,7 @@ run_k(const BenchConfig *config,
 	  const Stream		*s,
 	  VsTopK			*topk,
 	  VsTopK			*unique_topk,
-	  VsTopKEntry		*out,
+	  PrismTuple		*out,
 	  uint32_t			 k,
 	  uint32_t			 count,
 	  KResult			*res)
@@ -343,7 +343,7 @@ cmd_bench_topk(CmdContext *ctx)
 	stream.err		  = vs_memctx_alloc(arena, max_count * sizeof(Distance));
 	stream.ids		  = vs_memctx_alloc(arena, max_count * sizeof(uint64_t));
 	stream.unique_ids = vs_memctx_alloc(arena, max_count * sizeof(uint64_t));
-	VsTopKEntry *out = vs_memctx_alloc(arena, max_count * sizeof(VsTopKEntry));
+	PrismTuple *out	  = vs_memctx_alloc(arena, max_count * sizeof(PrismTuple));
 
 	VsTopK topk;
 	VsTopK unique_topk;
