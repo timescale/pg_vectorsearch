@@ -96,6 +96,27 @@ SELECT pg_vectorsearch_version() = :'to_version' AS current_library;
  t
 (1 row)
 
+-- The distance functions price their calls by dimension and storage. The
+-- functions existed before; the update attaches the support function.
+SELECT p.oid::regprocedure AS function, p.prosupport::regproc AS support
+FROM pg_proc p
+WHERE p.prosupport IN ('vs_vec32_distance_support'::regproc,
+                       'vs_vec16_distance_support'::regproc)
+ORDER BY p.oid::regprocedure::text;
+                 function                  |          support          
+-------------------------------------------+---------------------------
+ cosine_distance(vec16,vec16)              | vs_vec16_distance_support
+ cosine_distance(vec32,vec32)              | vs_vec32_distance_support
+ inner_product(vec16,vec16)                | vs_vec16_distance_support
+ inner_product(vec32,vec32)                | vs_vec32_distance_support
+ l2_distance(vec16,vec16)                  | vs_vec16_distance_support
+ l2_distance(vec32,vec32)                  | vs_vec32_distance_support
+ vec16_l2_squared_distance(vec16,vec16)    | vs_vec16_distance_support
+ vec16_negative_inner_product(vec16,vec16) | vs_vec16_distance_support
+ vec32_l2_squared_distance(vec32,vec32)    | vs_vec32_distance_support
+ vec32_negative_inner_product(vec32,vec32) | vs_vec32_distance_support
+(10 rows)
+
 -- Functions still bound to a library other than the current one.
 SELECT p.oid::regprocedure AS function, p.probin
 FROM pg_proc p
