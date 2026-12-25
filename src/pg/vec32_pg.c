@@ -133,6 +133,59 @@ vs_vec32_out(PG_FUNCTION_ARGS)
 	PG_RETURN_CSTRING(buf.data);
 }
 
+/*
+ * Binary I/O, used by binary COPY and by clients that request binary
+ * results. The wire format is: dim (int16), a reserved int16 that must be
+ * zero, then dim float4 values, all in network byte order. That is the
+ * layout pgvector uses for vector, so a client's vector codec can be
+ * registered for this type.
+ */
+PG_FUNCTION_INFO_V1(vs_vec32_recv);
+
+Datum
+vs_vec32_recv(PG_FUNCTION_ARGS)
+{
+	StringInfo buf	  = (StringInfo)PG_GETARG_POINTER(0);
+	int32	   typmod = PG_GETARG_INT32(2);
+	int		   dim	  = (int16)pq_getmsgint(buf, sizeof(int16));
+	int		   unused = (int16)pq_getmsgint(buf, sizeof(int16));
+
+	/* Validate the header before allocating from it. */
+	vs_pg_check_dim_valid(dim);
+	vs_pg_check_expected_dim(dim, typmod);
+	if (unused != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+				 errmsg("invalid binary representation for vec32"),
+				 errdetail("Reserved field is %d, expected 0.", unused)));
+
+	Vec32 *result = vs_pg_vec32_alloc(dim);
+	for (int i = 0; i < dim; i++)
+	{
+		result->x[i] = pq_getmsgfloat4(buf);
+		vs_pg_check_value_finite(result->x[i]);
+	}
+
+	PG_RETURN_VEC32_P(result);
+}
+
+PG_FUNCTION_INFO_V1(vs_vec32_send);
+
+Datum
+vs_vec32_send(PG_FUNCTION_ARGS)
+{
+	Vec32		  *v = PG_GETARG_VEC32_P(0);
+	StringInfoData buf;
+
+	pq_begintypsend(&buf);
+	pq_sendint16(&buf, (uint16)v->dim);
+	pq_sendint16(&buf, (uint16)v->unused);
+	for (int i = 0; i < v->dim; i++)
+		pq_sendfloat4(&buf, v->x[i]);
+
+	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+}
+
 PG_FUNCTION_INFO_V1(vs_vec32_typmod_in);
 
 Datum
