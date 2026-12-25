@@ -54,9 +54,10 @@
  * rotation cache. The storage pointers (centroid_storage / posting_storage /
  * page_base) are left zeroed for the caller to wire to its own VsPgStorage.
  *
- * Pointers placed into *base stay valid until the next relcache invalidation;
- * do not retain them across yield points. An open scan can process one
- * between rescans, which is why prism_beginscan copies pt_global_mean.
+ * base->pt_global_mean is a copy palloc'd in CurrentMemoryContext, so it
+ * survives a relcache invalidation; the caller's context owns it. Callers
+ * lock and read other relations after this call, and any lock can process
+ * an invalidation that frees the cached original.
  *
  * base->params is checked out from the process-local rotation-matrix cache
  * and MUST be released with a matching prism_release_params(base->dim,

@@ -376,9 +376,9 @@ prism_rabitq_cache_clear(void)
  * per-allocation because relcache wrote per-field cleanup for each of them; an
  * access method gets one line of cleanup written for it, so it gets one
  * allocation. Nor can the blob be grown and swapped later: PrismIndexBase
- * .pt_global_mean points into it. A scan copies the mean at beginscan, since
- * it can process an invalidation between rescans; other callers use the
- * pointer within a single call.
+ * .pt_global_mean points into it. prism_index_base_init hands every caller
+ * its own copy of the mean, since each goes on to do work (locks, TOAST
+ * reads) that can process an invalidation.
  *
  * LAZY CONTENT, which the single allocation does not prevent. The metapage
  * read is the floor — dim comes from it and dim sizes the blob — but the work
@@ -560,6 +560,20 @@ prism_index_base_init(Relation index, PrismIndexBase *base)
 	base->fastscan			   = c->has_fastscan ? prism_fastscan_bits : 0;
 	base->centroid_error_scale = (float)prism_centroid_error_scale;
 	base->centroid_beam_scale  = (float)prism_centroid_beam_scale;
+
+	/* The cached mean lives in rd_amcache, which a relcache invalidation
+	 * frees. Every caller goes on to lock or read relations -- a TOASTed
+	 * insert value, a maintenance pass's heap and TOAST relations, a scan
+	 * between rescans -- and any of those can process one. So hand back a copy
+	 * the caller owns. */
+	if (base->pt_global_mean != NULL)
+	{
+		size_t bytes = base->dim * sizeof(float);
+		float *mean	 = palloc(bytes);
+
+		memcpy(mean, base->pt_global_mean, bytes);
+		base->pt_global_mean = mean;
+	}
 }
 
 void
