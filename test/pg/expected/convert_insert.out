@@ -1,0 +1,177 @@
+Parsed test spec with 3 sessions
+
+starting permutation: c_convert i_ins o_wake o_probe o_rows o_converted
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step c_convert: CALL prism_convert_posting_to_fastscan('conv_idx', 0); <waiting ...>
+step i_ins: INSERT INTO conv VALUES (1001, '[61,0,0]'); <waiting ...>
+step o_wake: SELECT injection_points_wakeup('prism-convert-locked');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step c_convert: <... completed>
+step i_ins: <... completed>
+step o_probe: 
+    SELECT count(*) AS found FROM (
+        SELECT id FROM conv ORDER BY v <-> '[61,0,0]' LIMIT 1) t
+        WHERE id = 1001;
+
+found
+-----
+    1
+(1 row)
+
+step o_rows: 
+    SELECT count(*) AS indexed FROM (
+        SELECT id FROM conv ORDER BY v <-> '[1,0,0]' LIMIT 1000) t;
+
+indexed
+-------
+     61
+(1 row)
+
+step o_converted: 
+    SELECT bool_or(format = 'fastscan') AS converted
+        FROM prism_posting_pages('conv_idx');
+
+converted
+---------
+t        
+(1 row)
+
+
+starting permutation: c_fail c_convert i_ins o_wake o_probe o_rows o_converted
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step c_fail: 
+    SELECT injection_points_detach('prism-convert-published');
+    SELECT injection_points_attach('prism-convert-published', 'error');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step c_convert: CALL prism_convert_posting_to_fastscan('conv_idx', 0); <waiting ...>
+step i_ins: INSERT INTO conv VALUES (1001, '[61,0,0]'); <waiting ...>
+step o_wake: SELECT injection_points_wakeup('prism-convert-locked');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step c_convert: <... completed>
+ERROR:  error triggered for injection point prism-convert-published
+step i_ins: <... completed>
+step o_probe: 
+    SELECT count(*) AS found FROM (
+        SELECT id FROM conv ORDER BY v <-> '[61,0,0]' LIMIT 1) t
+        WHERE id = 1001;
+
+found
+-----
+    1
+(1 row)
+
+step o_rows: 
+    SELECT count(*) AS indexed FROM (
+        SELECT id FROM conv ORDER BY v <-> '[1,0,0]' LIMIT 1000) t;
+
+indexed
+-------
+     61
+(1 row)
+
+step o_converted: 
+    SELECT bool_or(format = 'fastscan') AS converted
+        FROM prism_posting_pages('conv_idx');
+
+converted
+---------
+t        
+(1 row)
+
+
+starting permutation: i_ins c_convert o_wake o_probe o_rows o_converted
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step i_ins: INSERT INTO conv VALUES (1001, '[61,0,0]');
+step c_convert: CALL prism_convert_posting_to_fastscan('conv_idx', 0); <waiting ...>
+step o_wake: SELECT injection_points_wakeup('prism-convert-locked');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step c_convert: <... completed>
+step o_probe: 
+    SELECT count(*) AS found FROM (
+        SELECT id FROM conv ORDER BY v <-> '[61,0,0]' LIMIT 1) t
+        WHERE id = 1001;
+
+found
+-----
+    1
+(1 row)
+
+step o_rows: 
+    SELECT count(*) AS indexed FROM (
+        SELECT id FROM conv ORDER BY v <-> '[1,0,0]' LIMIT 1000) t;
+
+indexed
+-------
+     61
+(1 row)
+
+step o_converted: 
+    SELECT bool_or(format = 'fastscan') AS converted
+        FROM prism_posting_pages('conv_idx');
+
+converted
+---------
+t        
+(1 row)
+
+
+starting permutation: i_ins o_probe o_rows
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step i_ins: INSERT INTO conv VALUES (1001, '[61,0,0]');
+step o_probe: 
+    SELECT count(*) AS found FROM (
+        SELECT id FROM conv ORDER BY v <-> '[61,0,0]' LIMIT 1) t
+        WHERE id = 1001;
+
+found
+-----
+    1
+(1 row)
+
+step o_rows: 
+    SELECT count(*) AS indexed FROM (
+        SELECT id FROM conv ORDER BY v <-> '[1,0,0]' LIMIT 1000) t;
+
+indexed
+-------
+     61
+(1 row)
+
