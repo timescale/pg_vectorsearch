@@ -76,9 +76,19 @@ CREATE FUNCTION vec32_typmod_in(cstring[]) RETURNS integer
     AS 'MODULE_PATHNAME', 'vs_vec32_typmod_in'
     LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION vec32_recv(internal, oid, integer) RETURNS vec32
+    AS 'MODULE_PATHNAME', 'vs_vec32_recv'
+    LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION vec32_send(vec32) RETURNS bytea
+    AS 'MODULE_PATHNAME', 'vs_vec32_send'
+    LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE TYPE vec32 (
     INPUT     = vec32_in,
     OUTPUT    = vec32_out,
+    RECEIVE   = vec32_recv,
+    SEND      = vec32_send,
     TYPMOD_IN = vec32_typmod_in,
     INTERNALLENGTH = VARIABLE,
     STORAGE   = external,
@@ -295,9 +305,19 @@ CREATE FUNCTION vec16_typmod_in(cstring[]) RETURNS integer
     AS 'MODULE_PATHNAME', 'vs_vec16_typmod_in'
     LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION vec16_recv(internal, oid, integer) RETURNS vec16
+    AS 'MODULE_PATHNAME', 'vs_vec16_recv'
+    LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION vec16_send(vec16) RETURNS bytea
+    AS 'MODULE_PATHNAME', 'vs_vec16_send'
+    LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE TYPE vec16 (
     INPUT     = vec16_in,
     OUTPUT    = vec16_out,
+    RECEIVE   = vec16_recv,
+    SEND      = vec16_send,
     TYPMOD_IN = vec16_typmod_in,
     INTERNALLENGTH = VARIABLE,
     STORAGE   = external,

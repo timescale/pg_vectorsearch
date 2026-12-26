@@ -176,3 +176,67 @@ SELECT v FROM t_vec ORDER BY v;
 (3 rows)
 
 DROP TABLE t_vec;
+-- Binary I/O, used by binary COPY and binary parameters/results. Wire format:
+-- dim int16, a reserved int16 that must be 0, then dim float4
+-- values, all big-endian. recv_as() runs the type's receive function on raw
+-- bytes, so malformed values can be fed in, and returns the value's send
+-- bytes, so a round trip is compared bit for bit.
+CREATE FUNCTION recv_as(bytea, regtype, int DEFAULT -1) RETURNS bytea
+    AS '$libdir/pgvs_test_helpers', 'vs_test_recv_as' LANGUAGE C STRICT;
+SELECT vec32_send('[1,-2,0.5]'::vec32);
+             vec32_send             
+------------------------------------
+ \x000300003f800000c00000003f000000
+(1 row)
+
+-- Received values re-encode to the same bits: -0, the smallest and largest
+-- subnormals, the smallest normal, one ULP above 1 and the largest finite value.
+SELECT recv_as(b, 'vec32') = b AS round_trips
+    FROM (VALUES ('\x0001000080000000'::bytea), ('\x0002000000000001007fffff'::bytea),
+                 ('\x00030000008000003f8000017f7fffff'::bytea), (vec32_send('[1,-2,0.5]'::vec32))) AS t(b);
+ round_trips 
+-------------
+ t
+ t
+ t
+ t
+(4 rows)
+
+-- Arrays of vec32 use the element's receive function.
+SELECT recv_as(array_send(a), 'vec32[]') = array_send(a) AS array_round_trips
+    FROM (VALUES (ARRAY['[1,2]', '[-0.5,3e38]']::vec32[])) AS t(a);
+ array_round_trips 
+-------------------
+ t
+(1 row)
+
+-- typmod is checked.
+SELECT recv_as(vec32_send('[1,2,3]'::vec32), 'vec32', 3) = vec32_send('[1,2,3]'::vec32) AS typmod_ok;
+ typmod_ok 
+-----------
+ t
+(1 row)
+
+SELECT recv_as(vec32_send('[1,2,3]'::vec32), 'vec32', 2); -- error
+ERROR:  expected 2 dimensions, not 3
+-- Header and values are validated before use.
+SELECT recv_as('\x00000000', 'vec32'); -- error: no dimensions
+ERROR:  vec32 must have at least 1 dimension
+SELECT recv_as('\xffff0000', 'vec32'); -- error: negative dim
+ERROR:  vec32 must have at least 1 dimension
+SELECT recv_as('\x80000000', 'vec32'); -- error: negative dim (sign bit)
+ERROR:  vec32 must have at least 1 dimension
+SELECT recv_as('\x3e810000', 'vec32'); -- error: 16001 dimensions
+ERROR:  vec32 cannot have more than 16000 dimensions
+SELECT recv_as('\x000100013f800000', 'vec32'); -- error: reserved field
+ERROR:  invalid binary representation for vec32
+DETAIL:  Reserved field is 1, expected 0.
+SELECT recv_as('\x000100007fc00000', 'vec32'); -- error: NaN
+ERROR:  NaN value not allowed in vec32
+SELECT recv_as('\x000100007f800000', 'vec32'); -- error: infinite
+ERROR:  infinite value not allowed in vec32
+SELECT recv_as('\x000200003f800000', 'vec32'); -- error: too few values
+ERROR:  insufficient data left in message
+SELECT recv_as('\x000100003f8000003f800000', 'vec32'); -- error: trailing bytes
+ERROR:  incorrect binary data format
+DROP FUNCTION recv_as(bytea, regtype, int);

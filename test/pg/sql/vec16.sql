@@ -76,3 +76,34 @@ SELECT l2_norm('[3,4]'::vec16);
 SELECT vec32_dims('[1,2,3]'::vec16);
 
 DROP TABLE t_hvec;
+
+-- Binary I/O, used by binary COPY and binary parameters/results. Wire format:
+-- dim int16, a reserved int16 that must be 0, then dim binary16
+-- values, all big-endian. recv_as() runs the type's receive function on raw
+-- bytes, so malformed values can be fed in, and returns the value's send
+-- bytes, so a round trip is compared bit for bit.
+CREATE FUNCTION recv_as(bytea, regtype, int DEFAULT -1) RETURNS bytea
+    AS '$libdir/pgvs_test_helpers', 'vs_test_recv_as' LANGUAGE C STRICT;
+SELECT vec16_send('[1,-2,0.5]'::vec16);
+-- Received values re-encode to the same bits: -0, the smallest and largest
+-- subnormals, the smallest normal and the largest finite magnitude.
+SELECT recv_as(b, 'vec16') = b AS round_trips
+    FROM (VALUES ('\x000100008000'::bytea), ('\x00020000000103ff'::bytea),
+                 ('\x000200000400fbff'::bytea), (vec16_send('[1,-2,0.5]'::vec16))) AS t(b);
+-- Arrays of vec16 use the element's receive function.
+SELECT recv_as(array_send(a), 'vec16[]') = array_send(a) AS array_round_trips
+    FROM (VALUES (ARRAY['[1,2]', '[-0.5,65504]']::vec16[])) AS t(a);
+-- typmod is checked.
+SELECT recv_as(vec16_send('[1,2,3]'::vec16), 'vec16', 3) = vec16_send('[1,2,3]'::vec16) AS typmod_ok;
+SELECT recv_as(vec16_send('[1,2,3]'::vec16), 'vec16', 2); -- error
+-- Header and values are validated before use.
+SELECT recv_as('\x00000000', 'vec16'); -- error: no dimensions
+SELECT recv_as('\xffff0000', 'vec16'); -- error: negative dim
+SELECT recv_as('\x80000000', 'vec16'); -- error: negative dim (sign bit)
+SELECT recv_as('\x3e810000', 'vec16'); -- error: 16001 dimensions
+SELECT recv_as('\x000100013c00', 'vec16'); -- error: reserved field
+SELECT recv_as('\x000100007e00', 'vec16'); -- error: NaN
+SELECT recv_as('\x000100007c00', 'vec16'); -- error: infinite
+SELECT recv_as('\x000200003c00', 'vec16'); -- error: too few values
+SELECT recv_as('\x000100003c003c00', 'vec16'); -- error: trailing bytes
+DROP FUNCTION recv_as(bytea, regtype, int);

@@ -23,8 +23,11 @@
 #include <commands/defrem.h>
 #include <fmgr.h>
 #include <funcapi.h>
+#include <lib/stringinfo.h>
 #include <storage/bufmgr.h>
+#include <utils/builtins.h>
 #include <utils/inval.h>
+#include <utils/lsyscache.h>
 #include <utils/tuplestore.h>
 
 #include "index/centroid_page.h"
@@ -227,4 +230,39 @@ vs_test_set_meta_flags(PG_FUNCTION_ARGS)
 	relation_close(index, ShareUpdateExclusiveLock);
 
 	PG_RETURN_VOID();
+}
+
+/*
+ * Decode raw wire bytes with a type's binary input function, the way binary
+ * COPY and binary parameters do, so a test can feed values no client would
+ * send. recv_as(bytes, type) returns the received value re-encoded by the
+ * type's binary output function, so a round trip can be compared bit for
+ * bit. Like the server, it errors if the input function leaves bytes unread.
+ */
+PG_FUNCTION_INFO_V1(vs_test_recv_as);
+
+Datum
+vs_test_recv_as(PG_FUNCTION_ARGS)
+{
+	bytea		  *raw	   = PG_GETARG_BYTEA_PP(0);
+	Oid			   typid   = PG_GETARG_OID(1);
+	int32		   typmod  = PG_GETARG_INT32(2);
+	Oid			   recvfn  = InvalidOid;
+	Oid			   ioparam = InvalidOid;
+	Oid			   sendfn  = InvalidOid;
+	bool		   varlena = false;
+	StringInfoData buf;
+
+	getTypeBinaryInputInfo(typid, &recvfn, &ioparam);
+	getTypeBinaryOutputInfo(typid, &sendfn, &varlena);
+
+	initStringInfo(&buf);
+	appendBinaryStringInfo(&buf, VARDATA_ANY(raw), VARSIZE_ANY_EXHDR(raw));
+	Datum value = OidReceiveFunctionCall(recvfn, &buf, ioparam, typmod);
+	if (buf.cursor != buf.len)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+				 errmsg("incorrect binary data format")));
+
+	PG_RETURN_BYTEA_P(OidSendFunctionCall(sendfn, value));
 }
