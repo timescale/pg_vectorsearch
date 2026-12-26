@@ -268,6 +268,7 @@ else
         'split_toast_lock',
         'maintenance_lock',
         'split_insert_retry',
+        'convert_insert',
       ]
 
       test('isolation',
