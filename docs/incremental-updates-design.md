@@ -30,8 +30,13 @@ sets `PRISM_POSTING_FLAG_DELETED` so later scans skip the entry. Centroids do
 not move with inserts. Replication (`soar_lambda`, `boundary_epsilon`) is a
 build-time assignment; a foreground insert lands in one list.
 
-Runtime writes go through `GenericXLog` full-page images. A build batches WAL
-with `log_newpage_range()`.
+Runtime writes through the storage layer (`write_page` / `commit_page`) go
+through `GenericXLog`: a new page is logged as a full image, and a change to an
+existing page as a delta against the page as it was. The caller edits the
+registered copy, not the shared buffer, so an error mid-edit leaves the buffer
+as it was logged. Two maintenance steps (the centroid's posting head and the
+metapage's fastscan flag) still register full images directly. A build batches
+WAL with `log_newpage_range()`.
 
 ## 3. PostgreSQL mechanisms to leverage
 

@@ -333,6 +333,28 @@ else
         is_parallel: false,
         protocol: 'tap',
       )
+
+      # An insert that errors between editing a page and committing it leaves
+      # nothing behind; checked on a standby with wal_consistency_checking.
+      test('tap_write_error',
+        find_program(meson.current_source_dir() / 't' / 'run-tap.sh'),
+        args: [
+          meson.current_source_dir() / 't' / '005_write_error.pl',
+        ],
+        env: {
+          'PG_PERL_DIR': pg_perl_dir,
+          'PATH': pg_bindir + ':' + run_command(
+            'sh', '-c', 'echo $PATH', check: true).stdout().strip(),
+          'PG_REGRESS': pg_pkglibdir / 'pgxs' / 'src' / 'test' / 'regress'
+                        / 'pg_regress',
+          'TESTDATADIR': meson.current_build_dir() / 'tmp_check_write_error',
+          'TESTLOGDIR': meson.current_build_dir() / 'tap_log_write_error',
+        },
+        depends: [pgvs_ext_so],
+        timeout: 300,
+        is_parallel: false,
+        protocol: 'tap',
+      )
     endif
   endif
 endif

@@ -453,6 +453,64 @@ SQL
 		'posting entries live between pd_lower and pd_upper, so page_std must be false');
 }
 
+# Runtime writes are WAL-logged as a delta against the page as it was, not as a
+# full image, so a standby rebuilds each page from its own copy plus the change.
+# Check the result byte for byte, page by page, after the build and after each
+# round of inserts, deletes, VACUUM and rebalance into the same lists -- before
+# the checkpoint that ends the round, since a later full-page image could hide
+# an earlier mismatch. A query that agrees can still hide a page that differs in
+# bytes it does not read. The first 10 bytes (LSN and checksum) legitimately
+# differ and are skipped; the rest of the header, pd_lower and pd_upper
+# included, must match.
+SKIP:
+{
+	skip 'pageinspect not available', 5 unless $has_pageinspect;
+
+	my $idx = 'idx_bytes';
+	my $pages = <<"SQL";
+SELECT b || ':' || md5(substr(get_raw_page('$idx', b), 11))
+FROM generate_series(0, pg_relation_size('$idx') / current_setting('block_size')::int - 1) b
+ORDER BY b
+SQL
+	my $compare = sub {
+		my ($label) = @_;
+		$primary->wait_for_catchup($standby);
+		my @on_primary = split /\n/, $primary->safe_psql('postgres', $pages);
+		my @on_standby = split /\n/, $standby->safe_psql('postgres', $pages);
+		is_deeply(\@on_standby, \@on_primary,
+			"bytes: every index page matches on the standby $label");
+		return scalar(@on_primary);
+	};
+
+	$primary->safe_psql('postgres',
+		"CREATE INDEX $idx ON tv USING prism (v) "
+	  . "WITH (fastscan = off, centroid_compression = true, "
+	  . "centroid_fastscan = off, nlist = 4)");
+	$compare->('after build');
+	my $npages;
+	for my $r (1 .. 3)
+	{
+		$primary->safe_psql('postgres', <<"SQL");
+INSERT INTO tv
+    SELECT g, ('[' || (SELECT string_agg((sin(g * 0.17 * $r + j))::text, ',')
+                       FROM generate_series(1, $dim) j) || ']')::vec32($dim)
+    FROM generate_series($rows + $r * 1000, $rows + $r * 1000 + 600) g;
+DELETE FROM tv WHERE id > $rows AND id % (5 + $r) = 0;
+VACUUM tv;
+SET client_min_messages = warning;
+CALL prism_rebalance('$idx', 200);
+SQL
+		$npages = $compare->("after round $r");
+		# The next round's first touch of each page comes after a checkpoint,
+		# so PostgreSQL logs those pages under its full_page_writes rules.
+		$primary->safe_psql('postgres', 'CHECKPOINT');
+	}
+	ok($npages > 10, "bytes: index spans many pages ($npages)");
+
+	$primary->safe_psql('postgres', "DROP INDEX $idx");
+	$primary->safe_psql('postgres', "DELETE FROM tv WHERE id > $rows");
+}
+
 $standby->stop;
 $primary->stop;
 done_testing();
