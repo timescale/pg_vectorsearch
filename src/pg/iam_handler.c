@@ -122,7 +122,7 @@ prism_insert(
 	Dimension dim = base.dim;
 
 	VsPgStorage storage;
-	vs_pg_storage_init(&storage, index, NULL, base.metric);
+	vs_pg_storage_init_insert(&storage, index);
 	base.centroid_storage = &storage.base;
 	base.posting_storage  = &storage.base;
 	base.page_base		  = NULL;
