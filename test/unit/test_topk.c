@@ -977,10 +977,9 @@ select_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
 
 	for (uint32_t i = 0; i < N; i++)
 	{
-		state	   = state * 1664525u + 1013904223u;
 		entries[i] = (PrismTuple){
 				.id		  = i + 1,
-				.distance = (Distance)((state >> 8) % distinct),
+				.distance = (Distance)((vs_test_rand(&state) >> 8) % distinct),
 		};
 	}
 
@@ -1054,10 +1053,9 @@ sort_nearest_of_many(VsTestResult *result, uint32_t want, uint32_t distinct)
 
 	for (uint32_t i = 0; i < N; i++)
 	{
-		state	   = state * 1664525u + 1013904223u;
 		entries[i] = (PrismTuple){
 				.id		  = (i * 2503u) % N + 1,
-				.distance = (Distance)((state >> 8) % distinct),
+				.distance = (Distance)((vs_test_rand(&state) >> 8) % distinct),
 		};
 	}
 	memcpy(expected, entries, N * sizeof(PrismTuple));
