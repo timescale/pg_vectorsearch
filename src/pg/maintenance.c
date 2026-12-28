@@ -23,12 +23,15 @@
  * transaction (require_own_transaction): they manage a maintenance pass
  * across possibly many lists, and letting them run inside a caller's
  * transaction would offer a rollback that does not roll back the pages
- * they have already written. convert_posting_to_fastscan performs one
- * atomic write with no such internal boundary, so it carries no such
+ * they have already written. convert_posting_to_fastscan rewrites a single
+ * list, with no transaction boundary of its own, so it carries no such
  * restriction -- it is meant to be called in a loop from a DO block or
- * function, e.g. to convert every cluster a query selects. A rollback leaves
- * the cluster converted, which is harmless: the entries are the same, and
- * scans read each page's format rather than trusting the cached flag.
+ * function, e.g. to convert every cluster a query selects. Its page writes
+ * are not undone by a rollback, so a rollback leaves the cluster converted
+ * and its old chain retired. That is harmless: the entries are the same,
+ * scans read each page's format rather than trusting the cached flag, and
+ * prism_rebalance tombstones the retired chain once its XID is past the
+ * horizon, which an aborted XID also passes.
  */
 
 #include <postgres.h>
@@ -156,6 +159,8 @@ reject_null_arg(FunctionCallInfo fcinfo, int argno, const char *argname)
 				 errmsg("%s must not be null", argname)));
 }
 
+static void retire_page(PrismPostingPageOpaque *op, void *state);
+
 PG_FUNCTION_INFO_V1(vs_convert_posting_to_fastscan);
 PG_FUNCTION_INFO_V1(vs_split_posting_list);
 PG_FUNCTION_INFO_V1(vs_rebalance);
@@ -230,7 +235,7 @@ open_index_for_maintenance(Oid indexoid)
  * The location depends on the page format: an AoS meta array for the
  * meta-based formats, or the packed per-group child array for a fastscan
  * centroid page. This must match how collect_leaf_entries reads the child, or
- * the compare-and-set in update_centroid_posting_head acts on the wrong slot.
+ * the compare-and-set in publish_converted_head acts on the wrong slot.
  */
 static BlockNumber *
 centroid_child_ptr(Page page, uint16_t entry_idx, Dimension dim)
@@ -246,48 +251,85 @@ centroid_child_ptr(Page page, uint16_t entry_idx, Dimension dim)
 }
 
 /*
- * Point a centroid leaf entry at new_head via WAL, but only if it still
- * points at expected_old_head. The compare-and-set runs under the same
- * exclusive lock as the write, with no gap. The maintenance entry points hold
- * a self-conflicting lock on the index (PRISM_MAINT_LOCK), so two
- * of them cannot race on one cluster in the first place -- but the
- * compare-and-set stays as a gate that does not depend on callers agreeing
- * about lock modes. The head pointer -- not the posting page's fastscan flag
- * -- is what conversion actually updates, so it is the correct thing to test.
+ * Point a centroid leaf entry at new_head and retire the old chain's head, in
+ * one WAL record -- but only if the leaf still points at expected_old_head.
  *
- * Returns true if it performed the update. Returns false if another
- * converter already moved the head, writing the current head to
- * *current_head_out (the caller's freshly built chain is then orphaned,
- * to be reclaimed by a later rebuild/VACUUM).
+ * The two changes have to land together. The caller holds the old head's page
+ * lock, and an insert waiting on that lock appends to whatever chain the head
+ * starts once it gets it. If the leaf moved but the head were not yet retired
+ * when the lock was released -- by an error between two separate writes, at
+ * transaction abort -- the waiting insert would append to the old chain, which
+ * nothing reaches any more. With both changes in one record, an insert that
+ * gets the lock either finds the leaf unchanged (the old chain is still the
+ * list) or finds the head retired and routes again, to the new chain.
+ *
+ * Buffer lock order is centroid page, then posting head. Inserts, scans and
+ * VACUUM never hold a posting page's content lock while waiting for a centroid
+ * page's, so this cannot deadlock with them.
+ *
+ * The compare-and-set runs under the same exclusive lock as the write. The
+ * maintenance entry points hold a self-conflicting lock on the index
+ * (PRISM_MAINT_LOCK), so two of them cannot race on one cluster in the first
+ * place -- but the check stays as a gate that does not depend on callers
+ * agreeing about lock modes. The head pointer -- not the posting page's
+ * fastscan flag -- is what conversion actually updates, so it is the correct
+ * thing to test.
+ *
+ * Returns true if it made the change, with the old head's next page in
+ * *old_next_out so the caller can retire the rest of the chain. Returns false
+ * if another converter already moved the head, writing the current head to
+ * *current_head_out (the caller's freshly built chain is then orphaned).
  */
 static bool
-update_centroid_posting_head(
+publish_converted_head(
 		Relation	 index,
 		BlockNumber	 centroid_page,
 		uint16_t	 entry_idx,
 		BlockNumber	 expected_old_head,
 		BlockNumber	 new_head,
 		Dimension	 dim,
-		BlockNumber *current_head_out)
+		uint64		 delete_xid,
+		BlockNumber *current_head_out,
+		BlockNumber *old_next_out)
 {
-	Buffer buf = ReadBuffer(index, centroid_page);
-	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	Buffer cbuf = ReadBuffer(index, centroid_page);
+	LockBuffer(cbuf, BUFFER_LOCK_EXCLUSIVE);
 
-	if (*centroid_child_ptr(BufferGetPage(buf), entry_idx, dim) !=
+	if (*centroid_child_ptr(BufferGetPage(cbuf), entry_idx, dim) !=
 		expected_old_head)
 	{
 		*current_head_out =
-				*centroid_child_ptr(BufferGetPage(buf), entry_idx, dim);
-		UnlockReleaseBuffer(buf);
+				*centroid_child_ptr(BufferGetPage(cbuf), entry_idx, dim);
+		UnlockReleaseBuffer(cbuf);
 		return false;
 	}
 
+	Buffer hbuf = ReadBuffer(index, expected_old_head);
+	LockBuffer(hbuf, BUFFER_LOCK_EXCLUSIVE);
+
 	GenericXLogState *state = GenericXLogStart(index);
-	Page page = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
-	*centroid_child_ptr(page, entry_idx, dim) = new_head;
+	Page			  cpage =
+			GenericXLogRegisterBuffer(state, cbuf, GENERIC_XLOG_FULL_IMAGE);
+	Page hpage =
+			GenericXLogRegisterBuffer(state, hbuf, GENERIC_XLOG_FULL_IMAGE);
+
+	*centroid_child_ptr(cpage, entry_idx, dim) = new_head;
+
+	/*
+	 * A posting page keeps its entries between pd_lower and pd_upper, the
+	 * region GenericXLogFinish treats as free and zeroes. Cover it first, as
+	 * the storage layer's commit does (pg_commit_page), so the head keeps its
+	 * entries -- scans holding a stale pointer still read them.
+	 */
+	((PageHeader)hpage)->pd_lower = ((PageHeader)hpage)->pd_upper;
+
+	PrismPostingPageOpaque *hop = prism_posting_opaque(hpage);
+	*old_next_out				= hop->next_blkno;
+	retire_page(hop, &delete_xid);
 
 	GenericXLogFinish(state);
-	UnlockReleaseBuffer(buf);
+	UnlockReleaseBuffer(hbuf);
+	UnlockReleaseBuffer(cbuf);
 	return true;
 }
 
@@ -402,6 +444,14 @@ vs_convert_posting_to_fastscan(PG_FUNCTION_ARGS)
 	uint16_t	entry_idx	  = leaf->entry_idx;
 	pfree(leaves);
 
+	/*
+	 * Hold the list's page lock from the copy until the old chain is retired,
+	 * as a split does. Inserts append under this lock, so none can land in the
+	 * old chain after its entries are copied; one that was waiting for it
+	 * wakes to a retired head and routes again, to the new chain.
+	 */
+	LockPage(index, old_head, ExclusiveLock);
+
 	/* Convert the posting chain */
 	VsPgStorage storage;
 	vs_pg_storage_init(&storage, index, NULL, DISTANCE_L2);
@@ -424,6 +474,7 @@ vs_convert_posting_to_fastscan(PG_FUNCTION_ARGS)
 	{
 		/* Calling again repairs a conversion that failed before setting the
 		 * flag. */
+		UnlockPage(index, old_head, ExclusiveLock);
 		if (ensure_meta_fastscan_flag(index))
 			CacheInvalidateRelcache(index);
 		index_close(index, NoLock);
@@ -436,20 +487,40 @@ vs_convert_posting_to_fastscan(PG_FUNCTION_ARGS)
 	}
 
 	/*
-	 * Publish the new head, but only if a concurrent converter has not
-	 * already moved it. If it has, our new_head chain is orphaned and the
-	 * winner's head is returned instead.
+	 * The XID that retires the old chain, assigned before publishing so that
+	 * nothing that can fail runs between the leaf moving and the old head
+	 * being retired. Any scan that could still hold a stale pointer into the
+	 * old chain took its snapshot no later than this XID (see
+	 * pg_retire_chain).
+	 */
+	uint64 delete_xid = U64FromFullTransactionId(GetTopFullTransactionId());
+
+	/*
+	 * Test hook: pauses after copying, while inserts still route to the locked
+	 * old head. No-op unless PG was built with injection points and a test
+	 * attached an action.
+	 */
+	INJECTION_POINT("prism-convert-locked", NULL);
+
+	/*
+	 * Publish the new head and retire the old one together, but only if a
+	 * concurrent converter has not already moved it. If it has, our new_head
+	 * chain is orphaned and the winner's head is returned instead.
 	 */
 	BlockNumber current_head;
-	if (!update_centroid_posting_head(
+	BlockNumber old_next;
+	if (!publish_converted_head(
 				index,
 				centroid_page,
 				entry_idx,
 				old_head,
 				new_head,
 				dim,
-				&current_head))
+				delete_xid,
+				&current_head,
+				&old_next))
 	{
+		UnlockPage(index, old_head, ExclusiveLock);
 		index_close(index, NoLock);
 		ereport(NOTICE,
 				(errmsg("cluster %d already converted by a concurrent "
@@ -458,6 +529,24 @@ vs_convert_posting_to_fastscan(PG_FUNCTION_ARGS)
 						current_head)));
 		PG_RETURN_VOID();
 	}
+
+	/*
+	 * Test hook: fires after the leaf has moved and the old head is retired,
+	 * still holding the page lock, so a test can raise an error here and show
+	 * a waiting insert routes to the new chain. No-op unless PG was built with
+	 * injection points and a test attached an action.
+	 */
+	INJECTION_POINT("prism-convert-published", NULL);
+
+	/*
+	 * Stamp the rest of the old chain with the same XID, so prism_rebalance
+	 * can later tombstone the whole chain as it does a split's. The head is
+	 * already retired, so no insert can reach these pages.
+	 */
+	if (old_next != InvalidBlockNumber)
+		prism_posting_chain_mutate(
+				&storage.base, old_next, retire_page, &delete_xid);
+	UnlockPage(index, old_head, ExclusiveLock);
 
 	/* Other backends cache the flag for the planner's cost estimate and the
 	 * format a split writes, so drop their cached copy once it is set. Scans
