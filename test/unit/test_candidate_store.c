@@ -107,10 +107,11 @@ drain_in_small_takes(VsTestResult *result, uint32_t copies, bool ordered)
 	/* A later copy is farther away. The rows are in a scattered order. */
 	for (uint32_t i = 0; i < ntuples; i++)
 	{
-		uint32_t pos = (uint32_t)(((uint64_t)i * 7919u) % ntuples);
-		uint64_t id	 = pos % NIDS + 1;
+		uint32_t pos  = (uint32_t)(((uint64_t)i * 7919u) % ntuples);
+		uint64_t id	  = pos % NIDS + 1;
+		uint32_t copy = pos / NIDS;
 
-		tuples[i] = tuple(id, (Distance)id + (Distance)(pos / NIDS) * 0.1f);
+		tuples[i] = tuple(id, (Distance)id + (Distance)copy * 0.1f);
 	}
 	prism_candidate_store_put(store, tuples, ntuples);
 
@@ -207,7 +208,10 @@ TEST(store_sorts_ties_across_takes)
 		if (n == 0)
 			break;
 		for (uint32_t i = 0; i < n; i++)
-			ASSERT_EQ(++last, taken[i].id, "by distance, then by id");
+		{
+			last++;
+			ASSERT_EQ(last, taken[i].id, "by distance, then by id");
+		}
 	}
 	ASSERT_EQ(NTUPLES, last, "every tuple came");
 

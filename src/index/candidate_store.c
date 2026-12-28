@@ -65,7 +65,7 @@ reserve_ids(ArrayCandidateStore *store, uint32_t n)
 
 	/* Every tuple before next was returned or has an id that was. */
 	for (uint32_t i = 0; i < store->next; i++)
-		vs_idset_test_add(&store->returned, store->tuples[i].id);
+		(void)vs_idset_test_add(&store->returned, store->tuples[i].id);
 }
 
 /*
