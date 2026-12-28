@@ -42,9 +42,13 @@
 #include <common/pg_prng.h>
 #include <math.h>
 #include <miscadmin.h>
+#include <nodes/pathnodes.h>
+#include <optimizer/optimizer.h>
+#include <optimizer/pathnode.h>
 #include <portability/instr_time.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
+#include <utils/relcache.h>
 #include <utils/sampling.h>
 
 #include "algo/distance.h"
@@ -535,7 +539,8 @@ resolve_build_params(
 	p->centroid_format = prism_resolve_format(index, p->metric, dim);
 	p->fan_out		   = prism_get_fan_out(index);
 
-	/* nlist: use relopt if set, otherwise auto from sqrt(reltuples).
+	/* nlist: use relopt if set, otherwise auto from the rows the index
+	 * covers (the predicate's share of the table, for a partial index).
 	 * The row estimate is computed once and surfaced to the caller (the
 	 * progress-reporting total needs it too): the never-analyzed
 	 * fallback samples heap pages, and sampling twice would double that
@@ -544,7 +549,7 @@ resolve_build_params(
 	uint32_t	  nlist_opt = (opts != NULL) ? (uint32_t)opts->nlist : 0;
 	uint32_t tpages_opt = (opts != NULL) ? (uint32_t)opts->target_pages : 0;
 
-	*est_rows = prism_estimate_heap_tuples(heap);
+	*est_rows = prism_estimate_index_tuples(heap, index);
 
 	if (nlist_opt > 0)
 		p->nlist = nlist_opt;
@@ -653,6 +658,70 @@ prism_estimate_heap_tuples(Relation heap)
 		UnlockReleaseBuffer(buf);
 	}
 	return rows / samples * nblocks;
+}
+
+/*
+ * Estimated rows an index covers: the heap estimate, scaled by the
+ * selectivity of the index predicate for a partial index. Automatic sizing
+ * must follow the indexed rows, not the table, or a partial index over a
+ * small slice of a large table gets far too many lists.
+ *
+ * The selectivity comes from the table's statistics through a minimal
+ * planner context holding just this relation. The RelOptInfo is filled by
+ * hand rather than by build_simple_rel(): that opens every index on the
+ * table, including this one, which REINDEX forbids while it is rebuilt.
+ *
+ * The result is only an estimate. Without column statistics the planner
+ * falls back to default selectivities (0.5% for an equality), which can be
+ * far from the true share of rows, so ANALYZE before building matters.
+ * rel->statlist is left empty, so extended statistics are not used and
+ * correlated conditions may be estimated differently than EXPLAIN would.
+ */
+double
+prism_estimate_index_tuples(Relation heap, Relation index)
+{
+	double rows = prism_estimate_heap_tuples(heap);
+	List  *pred = RelationGetIndexPredicate(index);
+
+	if (pred == NIL || rows <= 0)
+		return rows;
+
+	Query		  *query = makeNode(Query);
+	PlannerInfo	  *root	 = makeNode(PlannerInfo);
+	RangeTblEntry *rte	 = makeNode(RangeTblEntry);
+	RelOptInfo	  *rel	 = makeNode(RelOptInfo);
+
+	query->commandType = CMD_SELECT;
+	root->parse		   = query;
+	root->glob		   = makeNode(PlannerGlobal);
+	root->query_level  = 1;
+	root->planner_cxt  = CurrentMemoryContext;
+	root->wt_param_id  = -1;
+
+	rte->rtekind	 = RTE_RELATION;
+	rte->relid		 = RelationGetRelid(heap);
+	rte->relkind	 = RELKIND_RELATION;
+	rte->rellockmode = AccessShareLock;
+	rte->inFromCl	 = true;
+	query->rtable	 = list_make1(rte);
+
+	/* Only what selectivity estimation reads: identity, size, and the
+	 * user whose privileges decide whether the statistics may be used. */
+	rel->reloptkind = RELOPT_BASEREL;
+	rel->relid		= 1;
+	rel->relids		= bms_make_singleton(1);
+	rel->rtekind	= RTE_RELATION;
+	rel->tuples		= rows;
+	rel->rows		= rows;
+	rel->pages		= RelationGetNumberOfBlocks(heap);
+	rel->userid		= GetUserId();
+
+	setup_simple_rel_arrays(root);
+	root->simple_rel_array[1] = rel;
+
+	Selectivity sel = clauselist_selectivity(root, pred, 1, JOIN_INNER, NULL);
+
+	return rows * sel;
 }
 
 /* ----------------------------------------------------------------

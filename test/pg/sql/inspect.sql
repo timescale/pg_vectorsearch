@@ -513,6 +513,36 @@ SELECT * FROM prism_index_settings('idx_btree'::regclass);
 DROP INDEX idx_settings;
 DROP INDEX idx_default;
 
+-- A partial index is sized for the rows it covers, not the whole table:
+-- automatic nlist follows the predicate's share of the rows. 20,000 rows in
+-- 50 tenants; the partial index covers one tenant (400 rows). nlist is
+-- asserted against the automatic size for each row count, with room both for
+-- k-means returning fewer leaves than requested and for the sampled row
+-- estimate running a little above the true count.
+CREATE TABLE tenant_vecs (id int, tenant int, v vec32(4));
+INSERT INTO tenant_vecs
+    SELECT i, i % 50,
+           ARRAY[sin(i), cos(i), sin(i * 0.37), cos(i * 0.71)]::vec32(4)
+    FROM generate_series(1, 20000) i;
+ANALYZE tenant_vecs;
+CREATE INDEX tenant_vecs_one ON tenant_vecs USING prism (v) WHERE tenant = 7;
+CREATE INDEX tenant_vecs_all ON tenant_vecs USING prism (v);
+SELECT s.setting::int <= prism_auto_nlist(400, 4) * 5 / 4 AS partial_sized_for_its_rows,
+       s.setting::int > prism_auto_nlist(400, 4) / 2 AS partial_not_undersized,
+       a.setting::int <= prism_auto_nlist(20000, 4) * 5 / 4 AS full_sized_for_table,
+       a.setting::int > prism_auto_nlist(20000, 4) / 2 AS full_not_undersized
+    FROM prism_index_settings('tenant_vecs_one'::regclass) s,
+         prism_index_settings('tenant_vecs_all'::regclass) a
+    WHERE s.name = 'nlist' AND a.name = 'nlist';
+-- REINDEX rebuilds through the same sizing while the index is unavailable.
+-- squawk-ignore require-concurrent-reindex
+REINDEX INDEX tenant_vecs_one;
+SELECT setting::int <= prism_auto_nlist(400, 4) * 5 / 4 AS reindex_sized_for_its_rows,
+       setting::int > prism_auto_nlist(400, 4) / 2 AS reindex_not_undersized
+    FROM prism_index_settings('tenant_vecs_one'::regclass)
+    WHERE name = 'nlist';
+DROP TABLE tenant_vecs;
+
 DROP TABLE embeddings;
 DROP TABLE wide;
 

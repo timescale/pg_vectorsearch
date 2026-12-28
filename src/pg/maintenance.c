@@ -834,7 +834,8 @@ split_one_head(
 /*
  * Resolve the resting list size maintenance should aim at.
  *
- * Derived from the row count alone, deliberately ignoring the nlist
+ * Derived from the row count alone (the rows the index covers, so a partial
+ * index is sized for its own rows), deliberately ignoring the nlist
  * reloption. Above the dimension's per-list target squared that is the target
  * itself; below it the sqrt floor in prism_auto_nlist makes it smaller, which
  * is the regime where a hardcoded target would fight the build and merge a
@@ -871,7 +872,7 @@ resolve_target_entries(Relation heap, Relation index, Dimension dim)
 	uint32_t tpages = (opts != NULL) ? (uint32_t)opts->target_pages : 0;
 
 	return prism_target_entries_per_list(
-			prism_estimate_heap_tuples(heap), 0, dim, tpages);
+			prism_estimate_index_tuples(heap, index), 0, dim, tpages);
 }
 
 /* Common setup: base + storage + heap fetch context. */

@@ -555,6 +555,26 @@ DROP FUNCTION heap_tid_redirected(regclass, tid);
 DROP TABLE split_hot_roots;
 DROP TABLE split_hot;
 
+-- A partial index derives its target from the rows it covers, not the whole
+-- table. 20,000 rows in 50 tenants; the index covers one tenant (400 rows).
+-- Sized for 400 rows the derived rebalance splits the single list into about
+-- prism_auto_nlist(400, 4) lists; sized for the table it would stop at a few,
+-- and sized from a far-too-small row estimate it would oversplit.
+CREATE TABLE split_tenant (id int, tenant int, v vec32(4));
+INSERT INTO split_tenant
+    SELECT i, i % 50, ARRAY[(i / 50)::real, (i % 7)::real, 0, 0]::vec32(4)
+    FROM generate_series(1, 20000) i;
+ANALYZE split_tenant;
+CREATE INDEX split_tenant_idx ON split_tenant USING prism (v)
+    WITH (nlist = 1, centroid_fastscan = off) WHERE tenant = 7;
+SELECT setting::int = 1 AS starts_with_one_list
+    FROM prism_index_settings('split_tenant_idx') WHERE name = 'nlist';
+CALL prism_rebalance('split_tenant_idx');
+SELECT setting::int > prism_auto_nlist(400, 4) / 2 AS not_undersplit,
+       setting::int <= prism_auto_nlist(400, 4) * 5 / 4 AS not_oversplit
+    FROM prism_index_settings('split_tenant_idx') WHERE name = 'nlist';
+DROP TABLE split_tenant;
+
 -- Cleanup
 DROP TABLE split_test;
 DROP TABLE split_wide;
