@@ -175,6 +175,94 @@ vs_vec16_out(PG_FUNCTION_ARGS)
 	PG_RETURN_CSTRING(buf.data);
 }
 
+/*
+ * Binary I/O, used by binary COPY and by clients that request binary
+ * results. The wire format is: dim (int16), a reserved int16 that must be
+ * zero, then dim IEEE 754 binary16 values, each sent as its 16 bits in
+ * network byte order. That is the layout pgvector uses for halfvec, so a
+ * client's halfvec codec can be registered for this type.
+ */
+static inline uint16
+vec16_half_bits(half h)
+{
+	uint16 bits;
+
+	memcpy(&bits, &h, sizeof(bits));
+	return bits;
+}
+
+static inline half
+vec16_half_from_bits(uint16 bits)
+{
+	half h;
+
+	memcpy(&h, &bits, sizeof(h));
+	return h;
+}
+
+PG_FUNCTION_INFO_V1(vs_vec16_recv);
+
+Datum
+vs_vec16_recv(PG_FUNCTION_ARGS)
+{
+	StringInfo buf	  = (StringInfo)PG_GETARG_POINTER(0);
+	int32	   typmod = PG_GETARG_INT32(2);
+	int		   dim	  = (int16)pq_getmsgint(buf, sizeof(int16));
+	int		   unused = (int16)pq_getmsgint(buf, sizeof(int16));
+
+	/* Validate the header before allocating from it, with the same
+	 * dimension limits and messages as the text input. */
+	if (dim < 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_EXCEPTION),
+				 errmsg("vec16 must have at least 1 dimension")));
+	if (dim > VEC32_MAX_DIM)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("vec16 cannot have more than %d dimensions",
+						VEC32_MAX_DIM)));
+	vs_pg_check_expected_dim(dim, typmod);
+	if (unused != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+				 errmsg("invalid binary representation for vec16"),
+				 errdetail("Reserved field is %d, expected 0.", unused)));
+
+	Vec16 *result = vs_pg_vec16_alloc(dim);
+	for (int i = 0; i < dim; i++)
+	{
+		half h = vec16_half_from_bits(
+				(uint16)pq_getmsgint(buf, sizeof(uint16)));
+
+		/* The text input rejects these too. */
+		if (vs_half_is_nan(h) || vs_half_is_inf(h))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("%s value not allowed in vec16",
+							vs_half_is_nan(h) ? "NaN" : "infinite")));
+		result->x[i] = h;
+	}
+
+	PG_RETURN_VEC16_P(result);
+}
+
+PG_FUNCTION_INFO_V1(vs_vec16_send);
+
+Datum
+vs_vec16_send(PG_FUNCTION_ARGS)
+{
+	Vec16		  *v = PG_GETARG_VEC16_P(0);
+	StringInfoData buf;
+
+	pq_begintypsend(&buf);
+	pq_sendint16(&buf, (uint16)v->dim);
+	pq_sendint16(&buf, (uint16)v->unused);
+	for (int i = 0; i < v->dim; i++)
+		pq_sendint16(&buf, vec16_half_bits(v->x[i]));
+
+	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+}
+
 PG_FUNCTION_INFO_V1(vs_vec16_typmod_in);
 
 Datum
