@@ -26,45 +26,23 @@
 
 #include "algo/topk.h"
 #include "index/centroid_search.h"
+#include "index/exec_state.h"
 #include "index/index_base.h"
 #include "index/posting_scan.h"
+#include "index/stage_reranking.h"
 #include "index/stage_shortlisting.h"
 
-/* ----------------------------------------------------------------
- * Query statistics
- * ---------------------------------------------------------------- */
-
-typedef struct PrismQueryStats
-{
-	uint32_t centroid_pages_read;
-	uint32_t posting_pages_read;
-	uint32_t posting_pages_skipped; /* tombstoned all-dead pages skipped */
-	uint32_t posting_entries_scanned;
-	uint32_t clusters_scanned;
-	/* Adaptive probing was on, and it ended the scan before nprobe lists. */
-	bool adaptive_probing;
-	bool stopped_early;
-	/* Per-phase wall time in nanoseconds (0 when not measured). */
-	uint64_t centroid_ns; /* query rotation + centroid beam search */
-	uint64_t posting_ns;  /* cluster scan + candidate extraction */
-	uint64_t rerank_ns;	  /* exact-distance rerank (heap fetches) */
-	uint64_t rotation_ns; /* query rotation P^T*query (part of centroid_ns) */
-	/* Routing-quality diagnostic: deepest probe rank (0-based) among the
-	 * final top-k results, i.e. how many probed clusters were needed. */
-	uint32_t max_contrib_rank;
-} PrismQueryStats;
-
 /*
- * Candidate slots the extraction buffer holds per row of the top-k.
+ * Candidates to expect per row of the top-k.
  *
- * The error-bound gate admits more candidates than the top-k returns, so
- * the extraction buffer and its two ordering arrays are sized to a
- * multiple of max_k. They grow if a query turns out to admit more.
+ * Reranking and the query state each buffer the candidates of a query. The
+ * automatic rerank pool stays below this many per row up to an nprobe of
+ * about 3000. The buffers grow when a query has more.
  *
  * The scan's work_mem budget prices a row from this (see
- * PRISM_TOP_K_BYTES_PER_ROW in src/pg/scan.c), so the two must agree.
+ * PRISM_TOP_K_BYTES_PER_ROW in src/pg/scan.c).
  */
-#define PRISM_QUERY_CAND_PER_K 16
+#define PRISM_QUERY_CAND_PER_K 10
 
 /* ----------------------------------------------------------------
  * Query state — pre-allocated, reused across queries
@@ -110,19 +88,20 @@ typedef struct PrismQueryState
 	PrismCentroidScratch *centroid_scratch;
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
-	PrismShortlisting	  shortlisting;
-	PrismTuple			 *candidates;
-	uint32_t			  cand_cap;
-	uint32_t			  ncandidates;
+
+	/* The stages, and the one that the rows of the result come from */
+	PrismExecState	  estate;
+	PrismShortlisting shortlisting;
+	PrismReranking	  reranking;
+	PrismStage		 *last_stage;
 
 	/* What begin set up for the search, which runs on the first pull */
-	uint32_t		 k;
-	uint32_t		 nprobe;
-	VsDistanceMode	 mode;
-	bool			 can_rerank;
-	bool			 collect_ties;
-	PrismQueryStats *stats;
-	bool			 searched;
+	uint32_t	   k;
+	uint32_t	   nprobe;
+	VsDistanceMode mode;
+	bool		   can_rerank;
+	bool		   collect_ties;
+	bool		   searched;
 
 	/* Probe-order scratch: exact centroid distance + index per routed
 	 * cluster, used to re-rank the expanded probe set (prism.probe_expand).
@@ -145,10 +124,11 @@ typedef struct PrismQueryState
 	uint32_t	 probe_refs_cap; /* clusters the two buffers hold */
 	uint32_t	 probe_refs_max; /* most they may hold, a byte budget */
 
-	/* Result ordering (indices into candidates + final distances) */
-	uint32_t *result_order;
-	Distance *result_dists;
-	uint32_t  nresults;
+	/* The result, nearest first. The buffer can hold more tuples, which
+	 * did not make it into the result. */
+	PrismTuple *results;
+	uint32_t	results_capacity;
+	uint32_t	nresults;
 	/* The result prism_query_next returns next */
 	uint32_t next_result;
 } PrismQueryState;
@@ -213,8 +193,7 @@ void prism_query_end(PrismQueryState *qs);
 
 /*
  * Run a whole query at once, for a caller that wants the result as an
- * array. Returns the number of rows, which are
- * qs->candidates[qs->result_order[i]] at distance qs->result_dists[i].
+ * array. Returns the number of rows, which are in qs->results.
  */
 uint32_t prism_query_execute(
 		PrismQueryState *qs,

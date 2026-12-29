@@ -14,7 +14,6 @@
 #ifndef PRISM_STAGE_SHORTLISTING_H
 #define PRISM_STAGE_SHORTLISTING_H
 
-#include "core/memory.h"
 #include "index/candidate_store.h"
 #include "index/stage.h"
 
@@ -28,13 +27,14 @@ typedef struct PrismShortlisting
 	bool	 sorted;
 
 	/* The shortlist, made by the first take */
-	bool			  selected;
-	const PrismTuple *tuples;
-	uint32_t		  ntuples;
-	uint32_t		  next;
+	bool		selected;
+	PrismTuple *tuples;
+	uint32_t	ntuples;
+	uint32_t	next;
 } PrismShortlisting;
 
-void prism_shortlisting_init(PrismShortlisting *shortlisting, VsMemCtx memctx);
+void prism_shortlisting_init(
+		PrismShortlisting *shortlisting, PrismExecState *estate);
 
 /*
  * Start a query with the tuples that its search scored. The stage returns

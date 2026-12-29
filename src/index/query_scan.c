@@ -5,7 +5,7 @@
  * query_scan.c - Shared query execution for ANN search
  *
  * Beam search over centroids, posting list scan with RaBitQ
- * scoring, and candidate extraction. All buffers are pre-allocated
+ * scoring, and choosing the result. All buffers are pre-allocated
  * in init; the per-query path does zero allocations (except rare
  * topk candidate buffer growth).
  */
@@ -109,15 +109,14 @@ prism_query_state_init(
 	/* Top-K */
 	vs_topk_init(&qs->topk, max_k);
 
-	prism_shortlisting_init(&qs->shortlisting, qs->memctx);
-
-	/* Candidate extraction buffer */
-	qs->cand_cap   = max_k * PRISM_QUERY_CAND_PER_K;
-	qs->candidates = vs_alloc(qs->cand_cap * sizeof(PrismTuple));
-
-	/* Result ordering */
-	qs->result_order = vs_alloc(qs->cand_cap * sizeof(uint32_t));
-	qs->result_dists = vs_alloc(qs->cand_cap * sizeof(Distance));
+	/* Stages */
+	qs->estate = (PrismExecState){
+			.memctx = qs->memctx,
+			.dim	= dim,
+			.query	= qs->query_buf,
+	};
+	prism_shortlisting_init(&qs->shortlisting, &qs->estate);
+	prism_reranking_init(&qs->reranking, &qs->estate, &qs->shortlisting.base);
 
 	/* Posting scan iterator */
 	uint32_t max_entries = prism_posting_max_entries(dim);
@@ -668,59 +667,6 @@ scan_clusters(
 	}
 }
 
-/*
- * Shortlist the scored tuples and copy the result, at most `pool` tuples,
- * into the candidate buffer. A pool of 0 keeps them all.
- */
-static uint32_t
-take_candidates(PrismQueryState *qs, uint32_t pool)
-{
-	uint32_t	nscored;
-	PrismTuple *scored = vs_topk_survivors(&qs->topk, &nscored);
-
-	if (nscored > qs->cand_cap)
-	{
-		/* Grow geometrically so a run of gradually larger queries does
-		 * not realloc+copy on every step to the high-water mark. */
-		uint32_t want = qs->cand_cap * 2;
-		if (want < nscored)
-			want = nscored;
-		qs->cand_cap = want;
-
-		/* The buffers outlive the query, whose context the caller may
-		 * reset. Their contents are rewritten below. */
-		VsMemCtx caller_ctx = vs_memctx_switch(qs->memctx);
-
-		vs_free(qs->candidates);
-		vs_free(qs->result_order);
-		vs_free(qs->result_dists);
-		qs->candidates	 = vs_alloc(qs->cand_cap * sizeof(PrismTuple));
-		qs->result_order = vs_alloc(qs->cand_cap * sizeof(uint32_t));
-		qs->result_dists = vs_alloc(qs->cand_cap * sizeof(Distance));
-		vs_memctx_switch(caller_ctx);
-	}
-
-	prism_shortlisting_begin(
-			&qs->shortlisting, scored, nscored, pool, !qs->can_rerank);
-
-	uint32_t		  ncands = 0;
-	const PrismTuple *tuple;
-
-	while ((tuple = prism_stage_take(&qs->shortlisting.base)) != NULL)
-		qs->candidates[ncands++] = *tuple;
-	qs->ncandidates = ncands;
-	return ncands;
-}
-
-/* Monotonic nanosecond clock for per-phase query instrumentation. */
-static inline uint64_t
-prism_query_now_ns(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * VS_NS_PER_SEC + (uint64_t)ts.tv_nsec;
-}
-
 /* Route a query that prepare_query has already run on. */
 static uint32_t
 route_prepared(
@@ -736,9 +682,9 @@ route_prepared(
 	PrismCentroidSearchStats  local = {0};
 	PrismCentroidSearchStats *bs	= beam_stats ? beam_stats : &local;
 
-	uint64_t t_rot = prism_query_now_ns();
+	uint64_t t_rot = prism_now_ns();
 	vs_rabitq_rotate(qs->index->params, qvec, qs->pt_query);
-	bs->rotation_ns = prism_query_now_ns() - t_rot;
+	bs->rotation_ns = prism_now_ns() - t_rot;
 
 	return search_centroids(qs, qvec, nprobe, mode, bs);
 }
@@ -819,13 +765,13 @@ prism_query_rerank_pool_estimate(uint32_t k, uint32_t nprobe)
 }
 
 /*
- * Route, scan the posting lists and pick the candidates to rerank.
- * This is the search, and it runs on the first pull.
+ * Route the query, scan the posting lists and give the scored tuples to
+ * the stages. This is the search, and it runs on the first pull.
  */
-static PrismTuple *
-run_search(PrismQueryState *qs, uint32_t *ntuples)
+static void
+run_search(PrismQueryState *qs)
 {
-	PrismQueryStats *stats	= qs->stats;
+	PrismQueryStats *stats	= qs->estate.stats;
 	uint32_t		 k		= qs->k;
 	uint32_t		 nprobe = qs->nprobe;
 
@@ -859,13 +805,13 @@ run_search(PrismQueryState *qs, uint32_t *ntuples)
 	uint32_t n_route = prism_query_routed_clusters(
 			nprobe, qs->max_nprobe, qs->index->centroid_format);
 
-	uint64_t t0 = prism_query_now_ns();
+	uint64_t t0 = prism_now_ns();
 
 	PrismCentroidSearchStats beam_stats = {0};
 	uint32_t				 ncentroids =
 			route_prepared(qs, qs->query_buf, n_route, qs->mode, &beam_stats);
 
-	uint64_t t1 = prism_query_now_ns();
+	uint64_t t1 = prism_now_ns();
 
 	/*
 	 * The probed heads are chosen and their centroid pages released, but none
@@ -910,9 +856,15 @@ run_search(PrismQueryState *qs, uint32_t *ntuples)
 	if (pool > 0 && pool < k)
 		pool = k;
 
-	*ntuples = take_candidates(qs, pool);
+	uint32_t	nscored;
+	PrismTuple *scored = vs_topk_survivors(&qs->topk, &nscored);
 
-	uint64_t t2 = prism_query_now_ns();
+	/* Without a rerank the tuples are the result, so they have to come at
+	 * the nearest of their distances. */
+	prism_shortlisting_begin(
+			&qs->shortlisting, scored, nscored, pool, !qs->can_rerank);
+
+	uint64_t t2 = prism_now_ns();
 
 	if (stats != NULL)
 	{
@@ -922,83 +874,69 @@ run_search(PrismQueryState *qs, uint32_t *ntuples)
 		stats->posting_ns		   = t2 - t1;
 		stats->rotation_ns		   = beam_stats.rotation_ns;
 	}
-	return qs->candidates;
 }
 
-/* Rerank the candidates and pick the rows of the result. */
+/* Take the tuples from the stages and pick the rows of the result. */
 static void
-rank_candidates(
-		PrismQueryState *qs, const PrismTuple *candidates, uint32_t ncands)
+collect_results(PrismQueryState *qs)
 {
-	uint32_t   k		= qs->k;
-	VsStorage *ps		= qs->index->posting_storage;
-	uint64_t   t_rerank = prism_query_now_ns();
+	PrismQueryStats	 *stats = qs->estate.stats;
+	const PrismTuple *tuple;
+	uint32_t		  n = 0;
 
-	/* Rerank with exact distances if enabled and storage supports it */
-	if (qs->can_rerank && ncands > 0)
+	while ((tuple = prism_stage_take(qs->last_stage)) != NULL)
 	{
-		qs->nresults = vs_storage_rerank(
-				ps,
-				qs->query_buf,
-				qs->index->dim,
-				candidates,
-				ncands,
-				k,
-				qs->collect_ties,
-				qs->result_order,
-				qs->result_dists);
-		/*
-		 * A rerank returns the survivors of its own threshold, which can
-		 * exceed k where candidates tie at the k-th distance. Under
-		 * keep_ties that run is the point: the caller breaks the tie on
-		 * a column the index cannot see, and can only order rows it is
-		 * given. Otherwise nothing above can use them, so clamp.
-		 */
-		if (!qs->collect_ties && qs->nresults > k)
-			qs->nresults = k;
+		qs->results = vs_array_ensure_capacity(
+				qs->memctx,
+				qs->results,
+				&qs->results_capacity,
+				n + 1,
+				sizeof(PrismTuple));
+		qs->results[n++] = *tuple;
+	}
+
+	uint64_t started = prism_now_ns();
+
+	/*
+	 * A caller that breaks ties on a column the index cannot see gets
+	 * every row that ties with the k-th, since it can only order rows it
+	 * is given.
+	 */
+	if (qs->collect_ties)
+	{
+		vs_topk_tuples_sort_nearest(qs->results, n, n);
+		qs->nresults = vs_topk_ties_at(qs->results, n, qs->k);
 	}
 	else
-	{
-		qs->nresults = ncands < k ? ncands : k;
-		for (uint32_t i = 0; i < qs->nresults; i++)
-		{
-			qs->result_order[i] = i;
-			qs->result_dists[i] = candidates[i].distance;
-		}
-	}
+		qs->nresults = vs_topk_tuples_sort_nearest(qs->results, n, qs->k);
 
 #ifndef NDEBUG
 	for (uint32_t i = 0; i < qs->nresults; i++)
-	{
-		uint64_t id_i = candidates[qs->result_order[i]].id;
 		for (uint32_t j = i + 1; j < qs->nresults; j++)
-			if (id_i == candidates[qs->result_order[j]].id)
+			if (qs->results[i].id == qs->results[j].id)
 				vs_warn(VS_EXTENSION_NAME ": duplicate result at positions "
 										  "%u and %u",
 						i,
 						j);
-	}
 #endif
-
-	if (qs->query_undefined)
-		for (uint32_t i = 0; i < qs->nresults; i++)
-			qs->result_dists[i] = NAN;
 
 	/* Routing-quality diagnostic: deepest probe rank contributing a final
 	 * top-k result. Low values (relative to nprobe) => over-probing; values
 	 * near nprobe => neighbors genuinely routed deep (mis-routing). */
 	uint32_t max_rank = 0;
+
 	for (uint32_t i = 0; i < qs->nresults; i++)
 	{
-		uint32_t r = candidates[qs->result_order[i]].src;
-		if (r > max_rank)
-			max_rank = r;
+		if (qs->results[i].src > max_rank)
+			max_rank = qs->results[i].src;
+		if (qs->query_undefined)
+			qs->results[i].distance = NAN;
 	}
 
-	if (qs->stats != NULL)
+	if (stats != NULL)
 	{
-		qs->stats->max_contrib_rank = max_rank;
-		qs->stats->rerank_ns		= prism_query_now_ns() - t_rerank;
+		stats->max_contrib_rank = max_rank;
+		stats->rerank_ns += prism_now_ns() - started;
 	}
 }
 
@@ -1010,10 +948,8 @@ search_if_needed(PrismQueryState *qs)
 		return;
 	qs->searched = true;
 
-	uint32_t		  ntuples;
-	const PrismTuple *scored = run_search(qs, &ntuples);
-
-	rank_candidates(qs, scored, ntuples);
+	run_search(qs);
+	collect_results(qs);
 }
 
 void
@@ -1034,7 +970,7 @@ prism_query_begin(
 
 	/* Shortlisting borrows the buffer of qs->topk, which the next search
 	 * reuses and may free. */
-	prism_stage_reset(&qs->shortlisting.base);
+	prism_stage_reset(&qs->reranking.base);
 
 	/* The query is copied, because the caller's may be gone by the first
 	 * pull. */
@@ -1051,16 +987,18 @@ prism_query_begin(
 	 */
 	VsStorage *ps = qs->index->posting_storage;
 
-	qs->k			 = k;
-	qs->nprobe		 = nprobe;
-	qs->mode		 = mode;
-	qs->can_rerank	 = rerank && ps != NULL && ps->ops->rerank != NULL;
-	qs->collect_ties = keep_ties && qs->can_rerank;
-	qs->stats		 = stats;
-	qs->searched	 = false;
-	qs->ncandidates	 = 0;
-	qs->nresults	 = 0;
-	qs->next_result	 = 0;
+	qs->k			   = k;
+	qs->nprobe		   = nprobe;
+	qs->mode		   = mode;
+	qs->can_rerank	   = rerank && ps != NULL && ps->ops->rerank != NULL;
+	qs->collect_ties   = keep_ties && qs->can_rerank;
+	qs->last_stage	   = qs->can_rerank ? &qs->reranking.base
+										: &qs->shortlisting.base;
+	qs->estate.storage = ps;
+	qs->estate.stats   = stats;
+	qs->searched	   = false;
+	qs->nresults	   = 0;
+	qs->next_result	   = 0;
 }
 
 bool
@@ -1071,17 +1009,17 @@ prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 	if (qs->next_result >= qs->nresults)
 		return false;
 
-	uint32_t i = qs->next_result++;
+	const PrismTuple *tuple = &qs->results[qs->next_result++];
 
-	row->id		  = qs->candidates[qs->result_order[i]].id;
-	row->distance = qs->result_dists[i];
+	row->id		  = tuple->id;
+	row->distance = tuple->distance;
 	return true;
 }
 
 void
 prism_query_end(PrismQueryState *qs)
 {
-	prism_stage_reset(&qs->shortlisting.base);
+	prism_stage_reset(&qs->reranking.base);
 	qs->nresults	= 0;
 	qs->next_result = 0;
 	qs->searched	= true;

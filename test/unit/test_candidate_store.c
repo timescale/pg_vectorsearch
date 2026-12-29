@@ -361,3 +361,54 @@ TEST(store_gives_an_id_once_after_a_larger_query)
 	vs_free(tuples);
 	vs_memctx_delete(memctx);
 }
+
+/* A caller can hold on to tuples while it takes more of them. */
+TEST(store_does_not_move_tuples_it_returned)
+{
+	enum
+	{
+		NTUPLES = 300,
+		TAKE	= 20
+	};
+
+	VsMemCtx			 memctx = vs_memctx_create(NULL, "store test");
+	PrismTuple			 tuples[NTUPLES];
+	PrismTuple			*held[NTUPLES];
+	uint64_t			 ids[NTUPLES];
+	uint32_t			 nheld = 0;
+	PrismCandidateStore *store = prism_candidate_store_create(memctx);
+
+	/* Every id twice, in a scattered order */
+	for (uint32_t i = 0; i < NTUPLES; i++)
+	{
+		uint32_t pos = i * 7u % NTUPLES;
+
+		tuples[i] = tuple(pos / 2 + 1, (Distance)pos);
+	}
+	prism_candidate_store_put(store, tuples, NTUPLES);
+
+	for (;;)
+	{
+		uint32_t	n;
+		PrismTuple *taken =
+				prism_candidate_store_take_unique(store, TAKE, 0, &n);
+
+		if (n == 0)
+			break;
+		for (uint32_t i = 0; i < n; i++)
+		{
+			held[nheld]		  = &taken[i];
+			ids[nheld++]	  = taken[i].id;
+			taken[i].distance = -1.0f;
+		}
+	}
+
+	ASSERT_EQ(NTUPLES / 2, nheld, "each id once");
+	for (uint32_t i = 0; i < nheld; i++)
+	{
+		ASSERT_EQ(ids[i], held[i]->id, "the tuple is where it was");
+		ASSERT_TRUE(held[i]->distance == -1.0f, "with the change to it");
+	}
+
+	vs_memctx_delete(memctx);
+}

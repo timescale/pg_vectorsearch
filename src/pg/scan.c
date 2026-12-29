@@ -338,26 +338,23 @@ prism_rescan(
  *
  * Every allocation that scales with k, and none scale with the vector
  * dimension. Sizing this from anything less makes the work_mem ceiling
- * below a fiction: the extraction buffer alone is PRISM_QUERY_CAND_PER_K
- * entries per row, which dominates the rest by an order of magnitude.
+ * below a fiction, since the candidates dominate the rest by an order of
+ * magnitude.
  *
- *   vs_topk_init         one upper bound and one id per row, plus a
- *                         candidate array of two entries per row
- *   prism_query_state_init  PRISM_QUERY_CAND_PER_K candidates per row and an
- *                         index and a distance for each of them
+ *   the top-k             one upper bound and one id per row
+ *   the candidates        PRISM_QUERY_CAND_PER_K tuples per row, which stay
+ *                         in place for the whole query
+ *   reranking             a pointer to each of those tuples
+ *   the query state       a copy of each, to pick the result from
  *
- * Keep in step with those two. PRISM_QUERY_CAND_PER_K is the same constant
- * the allocator uses.
- *
- * This prices the state as initialized. The candidate arrays grow if a
- * query admits more candidates than the sizing allowed for, so a scan can
+ * The buffers grow if a query has more candidates than that, so a scan can
  * exceed this budget; work_mem bounds what the scan asks for, not the
  * high-water mark of a pathological query.
  */
-#define PRISM_TOP_K_BYTES_PER_ROW                                   \
-	(sizeof(Distance) + sizeof(uint64_t) + 2 * sizeof(PrismTuple) + \
-	 PRISM_QUERY_CAND_PER_K *                                       \
-			 (sizeof(PrismTuple) + sizeof(uint32_t) + sizeof(Distance)))
+#define PRISM_TOP_K_BYTES_PER_ROW          \
+	(sizeof(Distance) + sizeof(uint64_t) + \
+	 PRISM_QUERY_CAND_PER_K *              \
+			 (2 * sizeof(PrismTuple) + sizeof(PrismTuple *)))
 
 /*
  * Rows the top-k may be sized to, from work_mem.
@@ -571,7 +568,7 @@ record_search(PrismScanState *ss)
 	ss->stats.posting_pages_read	  = qstats->posting_pages_read;
 	ss->stats.posting_pages_skipped	  = qstats->posting_pages_skipped;
 	ss->stats.posting_entries_scanned = qstats->posting_entries_scanned;
-	ss->stats.rerank_candidates		  = ss->qstate.ncandidates;
+	ss->stats.rerank_candidates		  = qstats->shortlisted;
 	ss->stats.rerank_results		  = ss->qstate.nresults;
 	ss->stats.storage_reads			  = ss->storage.read_count;
 	ss->stats.centroid_ns			  = qstats->centroid_ns;
