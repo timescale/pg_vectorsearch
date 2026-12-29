@@ -85,7 +85,7 @@ Both paths build the same index and use the same operators (`<->`,
 CREATE EXTENSION pg_vectorsearch;
 
 -- PLAIN keeps the vector inline. EXTERNAL (the default) toasts a value
--- over ~2 kB, and rerank then pays an extra fetch the planner does not cost.
+-- over ~2 kB, and each read of it then pays an extra fetch.
 CREATE TABLE items (
     id serial PRIMARY KEY,
     embedding vec32(3) STORAGE PLAIN

@@ -23,6 +23,7 @@
 #include <access/heaptoast.h>
 #include <access/relation.h>
 #include <catalog/pg_class.h>
+#include <catalog/pg_statistic.h>
 #include <math.h>
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
@@ -43,6 +44,7 @@
 #include "scan.h"
 #include "scan_bound.h"
 #include "support_pg.h"
+#include "typeinfo.h"
 
 /*
  * Everything the individual terms below need, collected once so each can be
@@ -52,6 +54,7 @@ typedef struct CostInputs
 {
 	/* index shape, from the metapage */
 	Dimension dim;
+	Size	  elem_size;	/* bytes per element of the indexed type */
 	uint32_t  nlevels;		/* centroid tree depth */
 	bool	  has_fastscan; /* posting page format the index was built in */
 	PrismCentroidFormat centroid_format;
@@ -185,25 +188,73 @@ indexed_column_uses_toast(
 		PlannerInfo	 *root,
 		RelOptInfo	 *baserel,
 		IndexOptInfo *info,
-		Dimension	  dim)
+		Dimension	  dim,
+		Size		  elem_size)
 {
 	if (info->nkeycolumns < 1 || info->indexkeys[0] <= 0)
 		return false; /* expression index: nothing to look up */
 
-	AttrNumber attnum = info->indexkeys[0];
-	Oid		   reloid = root->simple_rte_array[baserel->relid]->relid;
+	/* Ask about the indexed column, at the indexed type's inline width. */
+	return vs_column_uses_toast(
+			root->simple_rte_array[baserel->relid]->relid,
+			info->indexkeys[0],
+			VS_VEC_INLINE_WIDTH(dim, elem_size));
+}
 
+/*
+ * Average stored width across a partitioned table's partitions, from the
+ * statistics ANALYZE keeps for it with stainherit set; 0 when there are none.
+ * get_attavgwidth() reads only the non-inherited row, which a partitioned
+ * table never has.
+ */
+static int32
+inherited_avgwidth(Oid reloid, AttrNumber attnum)
+{
+	/* The pg_statistic row for this column, gathered across partitions. */
+	HeapTuple tp = SearchSysCache3(
+			STATRELATTINH,
+			ObjectIdGetDatum(reloid),
+			Int16GetDatum(attnum),
+			BoolGetDatum(true));
+
+	/* Never analyzed: no statistics. */
+	if (!HeapTupleIsValid(tp))
+		return 0;
+
+	/* Average stored width in bytes. */
+	int32 width = ((Form_pg_statistic)GETSTRUCT(tp))->stawidth;
+
+	ReleaseSysCache(tp);
+	return width;
+}
+
+/*
+ * Whether a vector column's values are (or would be) stored out of line.
+ * Shared by the index estimate and the distance functions' support functions.
+ */
+bool
+vs_column_uses_toast(Oid reloid, AttrNumber attnum, Size inline_width)
+{
+	/* Look up the table: what kind it is, and whether it has a toast table. */
 	HeapTuple reltup = SearchSysCache1(RELOID, ObjectIdGetDatum(reloid));
 
 	if (!HeapTupleIsValid(reltup))
 		return false;
 
-	bool has_toast = OidIsValid(
-			((Form_pg_class)GETSTRUCT(reltup))->reltoastrelid);
+	Form_pg_class rel		  = (Form_pg_class)GETSTRUCT(reltup);
+	bool		  partitioned = rel->relkind == RELKIND_PARTITIONED_TABLE;
+	bool		  has_toast	  = OidIsValid(rel->reltoastrelid);
 
 	ReleaseSysCache(reltup);
 
-	if (!has_toast)
+	/*
+	 * No toast table: every value is inline. Except that a partitioned table
+	 * stores nothing itself, so it has no toast relation; its partitions do.
+	 * The planner can cost an expression on the parent's column, so judge it
+	 * by what its partitions hold: the statistics ANALYZE gathers across them,
+	 * or else the column's declared storage and width.
+	 */
+	if (!has_toast && !partitioned)
 		return false;
 
 	/*
@@ -215,9 +266,10 @@ indexed_column_uses_toast(
 	 * compressed but kept in the tuple counts as inline, paying a
 	 * decompress but no toast lookup.
 	 */
-	Size  inline_width = VARHDRSZ + sizeof(int32) + sizeof(float) * dim;
-	int32 avgwidth	   = get_attavgwidth(reloid, attnum);
+	int32 avgwidth = partitioned ? inherited_avgwidth(reloid, attnum)
+								 : get_attavgwidth(reloid, attnum);
 
+	/* Analyzed: a stored width well under the vector's own is a pointer. */
 	if (avgwidth > 0)
 		return (Size)avgwidth < inline_width / 2;
 
@@ -239,9 +291,11 @@ indexed_column_uses_toast(
 
 	ReleaseSysCache(atttup);
 
+	/* Declared PLAIN: never out of line. */
 	if (storage == TYPSTORAGE_PLAIN)
 		return false;
 
+	/* Otherwise out of line if a vector this wide would not fit inline. */
 	return inline_width > TOAST_TUPLE_THRESHOLD;
 }
 
@@ -273,6 +327,8 @@ gather_cost_inputs(
 
 	PrismScanInfo si = prism_cache_scan_info(index);
 
+	/* Element size of the indexed type, for the out-of-line check. */
+	in->elem_size = prism_cache_type_info(index)->ops->element_size;
 	index_close(index, NoLock);
 
 	in->dim				= si.dim;
@@ -635,10 +691,14 @@ search_page_cost(const CostInputs *in, PlannerInfo *root, IndexOptInfo *info)
  * baserel->pages is all the planner has -- the toast relation carries no
  * statistics. So such a column is charged for a small heap plus the
  * per-candidate detoast, while the same vectors inline are charged for the
- * large heap they make. At scale the detoast term dominates and the
- * ordering is right; on a small table it is backwards, and a sequential
- * scan over a toasted column can win an estimate it loses badly in
- * practice.
+ * large heap they make. Neither side charges the toast pages themselves:
+ * here the detoast factor stands in for them, and a sequential scan pays
+ * the same factor per row on its distance calls (distance_cost.c), so the
+ * two plans are priced the same way. Not identically: this multiplies the
+ * tuple cost too, the support functions only the distance. The heap-page
+ * term still differs: an out-of-line table's heap is small, so with a
+ * selective filter its sequential scan can look cheaper on paper than the
+ * same table inline, though it is slower in practice.
  */
 static double
 rerank_cost(
@@ -653,7 +713,9 @@ rerank_cost(
 	uint32_t capped = prism_query_rerank_pool_estimate(in->k_eff, in->nprobe);
 	double	 pool	= capped > 0 ? (double)capped : in->scanned_pl_entries;
 
-	bool external = indexed_column_uses_toast(root, baserel, info, in->dim);
+	/* Will each candidate's vector need fetching from the toast table? */
+	bool external = indexed_column_uses_toast(
+			root, baserel, info, in->dim, in->elem_size);
 	/*
 	 * Reaching one tuple is what cpu_tuple_cost prices; scoring it is one
 	 * exact distance over the vector it holds.

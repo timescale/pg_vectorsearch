@@ -741,6 +741,272 @@ ROLLBACK;
 -- no index in this file reaches is a third level -- the clustering would
 -- need far more rows than a regression test should build -- so the deeper
 -- recursion of that branch is unexercised.
+-- ---------------------------------------------------------------------
+-- The distance functions' own price (planner support functions)
+-- ---------------------------------------------------------------------
+-- The distance functions' own price. Without a support function the
+-- planner charges every call one flat operator, whatever the dimension or
+-- where the vector is stored, so a sequential scan that sorts by distance
+-- was priced far below the work it does, while the index estimate above
+-- prices its distances by both. The support function prices a call the way
+-- the index prices an exact distance: dimension / 8 operators, six times
+-- that for a vector stored out of line.
+--
+-- Read as cost per call, in operators: the difference between computing
+-- the distance and not, per row, over cpu_operator_cost. That is free of the
+-- page costs and of the machine. Parallel workers off so the scan's rows
+-- are not divided between them.
+SET max_parallel_workers_per_gather = 0;
+CREATE FUNCTION ops_per_call(tbl text, expr text) RETURNS numeric
+    LANGUAGE plpgsql AS $$
+DECLARE
+    j json;
+    with_d float8;
+    without float8;
+    nrows float8;
+BEGIN
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT %s FROM %s', expr, tbl) INTO j;
+    with_d := (j->0->'Plan'->>'Total Cost')::float8;
+    nrows := (j->0->'Plan'->>'Plan Rows')::float8;
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT 1 FROM %s', tbl) INTO j;
+    without := (j->0->'Plan'->>'Total Cost')::float8;
+    RETURN round(((with_d - without) / nrows
+                  / current_setting('cpu_operator_cost')::float8)::numeric);
+END $$;
+-- wide_vec holds 600-dimension vec32 out of line, wide_plain the same
+-- vectors inline: 75 operators inline, 450 out of line.
+SELECT ops_per_call('wide_plain', 'v <-> v') AS inline_600,
+       ops_per_call('wide_vec', 'v <-> v') AS out_of_line_600;
+ inline_600 | out_of_line_600 
+------------+-----------------
+         75 |             450
+(1 row)
+
+-- Every operator and the squared-L2 function behind the L2 opclass.
+SELECT ops_per_call('wide_vec', 'v <=> v') AS cosine,
+       ops_per_call('wide_vec', 'v <#> v') AS negative_inner,
+       ops_per_call('wide_vec', 'inner_product(v, v)') AS inner,
+       ops_per_call('wide_vec', 'vec32_l2_squared_distance(v, v)') AS l2_squared;
+ cosine | negative_inner | inner | l2_squared 
+--------+----------------+-------+------------
+    450 |            450 |   450 |        450
+(1 row)
+
+-- A binary-compatible cast reads the same stored value.
+SELECT ops_per_call('wide_vec', 'v::vec32 <-> v::vec32') AS through_a_cast;
+ through_a_cast 
+----------------
+            450
+(1 row)
+
+-- No type modifier on either side: nothing to price by, so procost.
+CREATE TABLE no_typmod (id int, v vec32);
+INSERT INTO no_typmod SELECT id, v FROM wide_vec;
+ANALYZE no_typmod;
+SELECT ops_per_call('no_typmod', 'v <-> v') AS unconstrained_is_procost;
+ unconstrained_is_procost 
+--------------------------
+                        1
+(1 row)
+
+-- A vector below eight dimensions still costs the one operator procost did.
+CREATE TABLE dim_3 (id int, v vec32(3));
+INSERT INTO dim_3 SELECT i, '[1,2,3]' FROM generate_series(1, 200) i;
+ANALYZE dim_3;
+SELECT ops_per_call('cost_test', 'v <-> v') AS dim_32,
+       ops_per_call('dim_3', 'v <-> v') AS dim_3_floor;
+ dim_32 | dim_3_floor 
+--------+-------------
+      4 |           1
+(1 row)
+
+-- vec16 is two bytes an element. 768 dimensions is 1544 bytes, inline, and
+-- before ANALYZE the only evidence is that width; four bytes an element
+-- would put it past the toast threshold and charge it six times over.
+CREATE TABLE half_768 (id int, v vec16(768));
+INSERT INTO half_768
+    SELECT i, (SELECT array_agg(sin(i * 0.1 + j)::real)
+               FROM generate_series(1, 768) j)::vec16(768)
+    FROM generate_series(1, 200) i;
+SELECT ops_per_call('half_768', 'v <=> v') AS vec16_768_inline_no_stats;
+ vec16_768_inline_no_stats 
+---------------------------
+                        96
+(1 row)
+
+-- The index estimate uses the same rule for its rerank fetches, with the
+-- indexed type's element size. A 768-dimension vec16 is inline whether or
+-- not the column permits toasting, so with no statistics to go on the
+-- rerank estimate must not change when the declared storage does. Read at
+-- four bytes an element it would be judged out of line before the switch.
+CREATE TABLE half_768_idx (id int, v vec16(768))
+    WITH (autovacuum_enabled = false);
+INSERT INTO half_768_idx
+    SELECT i, (SELECT array_agg(sin(i * 0.1 + j)::real)
+               FROM generate_series(1, 768) j)::vec16(768)
+    FROM generate_series(1, 600) i;
+CREATE INDEX half_768_idx_prism ON half_768_idx
+    USING prism (v vec16_cosine_ops);
+SET enable_seqscan = off;
+SET prism.rerank_pool = 200;
+SELECT cost_startup($q$
+           SELECT id FROM half_768_idx
+           ORDER BY v <=> (SELECT v FROM half_768_idx WHERE id = 1)
+           LIMIT 10$q$) AS default_storage \gset
+ALTER TABLE half_768_idx ALTER COLUMN v SET STORAGE PLAIN;
+SELECT cost_startup($q$
+           SELECT id FROM half_768_idx
+           ORDER BY v <=> (SELECT v FROM half_768_idx WHERE id = 1)
+           LIMIT 10$q$) = :default_storage AS rerank_vec16_judged_inline;
+ rerank_vec16_judged_inline 
+----------------------------
+ t
+(1 row)
+
+RESET prism.rerank_pool;
+RESET enable_seqscan;
+DROP TABLE half_768_idx;
+-- vec16 with statistics, 1024 dimensions: 2056 bytes, out of line by
+-- default (128 operators, six times over) and inline when PLAIN. b and u
+-- hold the same out-of-line values, u without a declared dimension: its
+-- storage still counts once the other argument supplies the dimension.
+CREATE TABLE half_1024 (id int, a vec16(1024) STORAGE PLAIN, b vec16(1024),
+                        u vec16);
+INSERT INTO half_1024
+    SELECT i, v, v, v
+    FROM (SELECT i, (SELECT array_agg(sin(i * 0.1 + j)::real)
+                     FROM generate_series(1, 1024) j)::vec16(1024) AS v
+          FROM generate_series(1, 200) i) s;
+ANALYZE half_1024;
+SELECT ops_per_call('half_1024', 'a <=> a') AS inline_1024,
+       ops_per_call('half_1024', 'b <=> b') AS out_of_line_1024,
+       ops_per_call('half_1024', 'b <#> b') AS negative_inner,
+       ops_per_call('half_1024', 'b <-> b') AS l2;
+ inline_1024 | out_of_line_1024 | negative_inner | l2  
+-------------+------------------+----------------+-----
+         128 |              768 |            768 | 768
+(1 row)
+
+SELECT ops_per_call('half_1024', 'a <=> b') AS one_side_out_of_line,
+       ops_per_call('half_1024', 'a <=> u') AS untyped_column_out_of_line,
+       ops_per_call('half_1024', 'u <=> a') AS same_reversed;
+ one_side_out_of_line | untyped_column_out_of_line | same_reversed 
+----------------------+----------------------------+---------------
+                  768 |                        768 |           768
+(1 row)
+
+-- A query vector bound as a parameter in a generic plan: the column side
+-- still supplies the dimension and the storage.
+SET plan_cache_mode = force_generic_plan;
+PREPARE half_param(vec16) AS SELECT $1 <=> b FROM half_1024;
+CREATE FUNCTION generic_ops_per_call() RETURNS numeric
+    LANGUAGE plpgsql AS $$
+DECLARE
+    j json;
+    with_d float8;
+    without float8;
+    nrows float8;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE half_param(NULL)' INTO j;
+    with_d := (j->0->'Plan'->>'Total Cost')::float8;
+    nrows := (j->0->'Plan'->>'Plan Rows')::float8;
+    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT 1 FROM half_1024' INTO j;
+    without := (j->0->'Plan'->>'Total Cost')::float8;
+    RETURN round(((with_d - without) / nrows
+                  / current_setting('cpu_operator_cost')::float8)::numeric);
+END $$;
+SELECT generic_ops_per_call() AS generic_parameter;
+ generic_parameter 
+-------------------
+               768
+(1 row)
+
+DROP FUNCTION generic_ops_per_call();
+DEALLOCATE half_param;
+RESET plan_cache_mode;
+-- A partitioned table stores nothing itself and has no toast relation;
+-- its partitions do. The planner can price the expression on the parent's
+-- column, so the parent is judged by the statistics ANALYZE gathers across
+-- its partitions: out of line here, though its own declared storage is
+-- PLAIN, and inline in the second, though its declared storage permits
+-- toasting. Never analyzed, it falls back on the declared storage.
+CREATE TABLE wide_parted (id int, v vec32(600)) PARTITION BY HASH (id);
+ALTER TABLE ONLY wide_parted ALTER COLUMN v SET STORAGE PLAIN;
+CREATE TABLE wide_parted_0 (id int, v vec32(600));
+CREATE TABLE wide_parted_1 (id int, v vec32(600));
+ALTER TABLE wide_parted ATTACH PARTITION wide_parted_0
+    FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+ALTER TABLE wide_parted ATTACH PARTITION wide_parted_1
+    FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO wide_parted SELECT id, v FROM wide_vec;
+ANALYZE wide_parted;
+SELECT ops_per_call('wide_parted', 'v <-> v') AS partitioned_out_of_line;
+ partitioned_out_of_line 
+-------------------------
+                     450
+(1 row)
+
+CREATE TABLE plain_parted (id int, v vec32(600)) PARTITION BY HASH (id);
+CREATE TABLE plain_parted_0 PARTITION OF plain_parted
+    FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE plain_parted_1 PARTITION OF plain_parted
+    FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+ALTER TABLE ONLY plain_parted_0 ALTER COLUMN v SET STORAGE PLAIN;
+ALTER TABLE ONLY plain_parted_1 ALTER COLUMN v SET STORAGE PLAIN;
+INSERT INTO plain_parted SELECT id, v FROM wide_vec;
+SELECT ops_per_call('plain_parted', 'v <-> v') AS never_analyzed_declared;
+ never_analyzed_declared 
+-------------------------
+                     450
+(1 row)
+
+ANALYZE plain_parted;
+SELECT ops_per_call('plain_parted', 'v <-> v') AS partitioned_inline;
+ partitioned_inline 
+--------------------
+                 75
+(1 row)
+
+DROP TABLE half_768, half_1024, wide_parted, plain_parted, no_typmod, dim_3;
+DROP FUNCTION ops_per_call(text, text);
+RESET max_parallel_workers_per_gather;
+-- What the price is for: a filtered top-k on vectors stored out of line.
+-- The filter raises the index's estimate (it must elect more candidates to
+-- keep k), so with each sequential call priced at one operator the
+-- sequential scan won even where the index was far cheaper. Priced by the
+-- work it does, the sequential scan now loses.
+--
+-- The planner choosing the index is all this asserts. Which rows the index
+-- returns is approximate as always: with a filter it elects candidates from
+-- the probed clusters only, so its answer can differ from the sequential
+-- scan's exact one.
+CREATE TABLE wide_filter (id int, grp int, v vec32(600));
+INSERT INTO wide_filter
+    SELECT i, i % 5, (SELECT array_agg(sin(i * 0.11 + j * 0.3)::real)
+                      FROM generate_series(0, 599) j)::vec32(600)
+    FROM generate_series(1, 3000) i;
+CREATE INDEX wide_filter_idx ON wide_filter USING prism (v);
+ANALYZE wide_filter;
+-- Inputs pinned so the comparison tests this rule rather than the
+-- automatic probe count or the machine's page costs.
+SET max_parallel_workers_per_gather = 0;
+SET prism.nprobe = 4;
+SET random_page_cost = 4;
+SET seq_page_cost = 1;
+SELECT plan_uses($q$
+    SELECT id FROM wide_filter WHERE grp = 0
+    ORDER BY v <-> (SELECT v FROM wide_filter WHERE id = 1)
+    LIMIT 10$q$, 'wide_filter_idx') AS filtered_out_of_line_uses_index;
+ filtered_out_of_line_uses_index 
+---------------------------------
+ t
+(1 row)
+
+RESET seq_page_cost;
+RESET random_page_cost;
+RESET prism.nprobe;
+RESET max_parallel_workers_per_gather;
+DROP TABLE wide_filter;
 DROP FUNCTION record_cost(text, int);
 DROP FUNCTION qv();
 DROP TABLE wide_vec, wide_plain, cost_mid;

@@ -19,6 +19,7 @@ extension_sources = files(
   'explain.c',
   'scan.c',
   'cost.c',
+  'distance_cost.c',
   'scan_bound.c',
   'bufstorage.c',
 )

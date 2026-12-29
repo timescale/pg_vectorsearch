@@ -86,6 +86,14 @@ FROM pg_extension WHERE extname = 'pg_vectorsearch';
 
 SELECT pg_vectorsearch_version() = :'to_version' AS current_library;
 
+-- The distance functions price their calls by dimension and storage. The
+-- functions existed before; the update attaches the support function.
+SELECT p.oid::regprocedure AS function, p.prosupport::regproc AS support
+FROM pg_proc p
+WHERE p.prosupport IN ('vs_vec32_distance_support'::regproc,
+                       'vs_vec16_distance_support'::regproc)
+ORDER BY p.oid::regprocedure::text;
+
 -- Functions still bound to a library other than the current one.
 SELECT p.oid::regprocedure AS function, p.probin
 FROM pg_proc p

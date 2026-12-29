@@ -69,6 +69,16 @@
  */
 #define PRISM_ENTRY_REPLICA_FACTOR 1.1
 
+/*
+ * Bytes a vec32 or vec16 of dim elements of elem_size bytes occupies inline:
+ * the varlena header, the int16 dimension and int16 reserved field, then
+ * the elements (VEC32_SIZE and VEC16_SIZE, without the types' headers).
+ */
+#define VS_VEC_INLINE_WIDTH(dim, elem_size) \
+	(VARHDRSZ + sizeof(int32) + (Size)(elem_size) * (Size)(dim))
+
+bool vs_column_uses_toast(Oid reloid, AttrNumber attnum, Size inline_width);
+
 void prism_cost_estimate(
 		PlannerInfo *root,
 		IndexPath	*path,

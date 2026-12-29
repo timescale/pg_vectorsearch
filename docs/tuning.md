@@ -212,6 +212,34 @@ Take effect during `CREATE INDEX` / `REINDEX`.
 | `prism.leaf_refine_threshold` | `0` (off) | Recall of sub-sampled builds; one extra table scan. | Re-center leaf encode references from the full table when the build sample was thin. | Large sub-sampled builds with recall shortfalls. |
 | `prism.log_build_stats` | `off` | Log volume only. | Per-phase build resource logging (superuser). | Debugging build performance. |
 
+## How the planner prices a distance
+
+The distance functions of `vec32` and `vec16` tell the planner what a call
+costs: about one operator per eight dimensions, and six times that when the
+column's vectors are stored out of line (TOAST, the default for vectors
+over about 2 kB). A sequential scan that sorts by distance is priced from
+these calls, and the index estimate prices its own exact distances the same
+way, so the two can be compared. Neither counts the toast pages read; the
+factor of six stands in for them. Which storage a column uses is read from
+its statistics, so run `ANALYZE` after loading; before that, the declared
+dimension and storage are used. A `COST` set on these functions with
+`ALTER FUNCTION` now applies only where neither argument declares a
+dimension.
+
+Choosing the index is choosing an approximate answer. With a `WHERE`
+filter the index elects its candidates from the clusters it probes, so it
+can return fewer rows than the `LIMIT`, or rows that are not the closest
+-- more so at a large `LIMIT` relative to `nprobe`. For better recall,
+raise `prism.nprobe` or use a partial index for the filter. For an exact
+answer, use a plan without the index, for example
+`SET LOCAL enable_indexscan = off` in the query's transaction, and check
+with `EXPLAIN` that the index is not used.
+
+These prices apply to this extension's own types. pgvector's `vector` and
+`halfvec` distance functions keep their flat cost of one operator, so with
+out-of-line vectors the planner can still prefer a sequential scan on
+those columns.
+
 ## Reading query behavior
 
 `EXPLAIN (ANALYZE)` on an index scan reports clusters scanned, pages
