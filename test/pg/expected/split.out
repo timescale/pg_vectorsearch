@@ -634,6 +634,53 @@ SELECT count(*) AS live_rows_found FROM (
 
 RESET enable_seqscan;
 DROP TABLE split_toast;
+-- A split writes routing centroids relative to the global mean, so the mean
+-- must survive a relcache invalidation during the pass. Opening the heap and
+-- its TOAST relation can process one that frees the index's cached copy; a
+-- split then encoded its centroids against freed memory and reported success,
+-- and searches routed some rows to the wrong list. debug_discard_caches = 1
+-- resets the caches at every such point on builds that support it; elsewhere
+-- this only checks the split.
+SELECT max_val::int > 0 AS discard_caches FROM pg_settings
+    WHERE name = 'debug_discard_caches' \gset
+CREATE TABLE split_inval (id serial, v vec16(1024));
+ALTER TABLE split_inval ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO split_inval (v)
+    SELECT (SELECT array_agg(((i % 2) * 10 + sin(i * 0.1 + j * 0.7))::real)
+            FROM generate_series(0, 1023) j)::vec16(1024)
+    FROM generate_series(1, 200) i;
+CREATE INDEX split_inval_idx ON split_inval USING prism (v vec16_l2_ops)
+    WITH (nlist = 1, centroid_fastscan = off);
+SELECT pg_relation_size(reltoastrelid) > 0 AS heap_toasted
+    FROM pg_class WHERE oid = 'split_inval'::regclass;
+ heap_toasted 
+--------------
+ t
+(1 row)
+
+\if :discard_caches
+SET debug_discard_caches = 1;
+\endif
+CALL prism_rebalance('split_inval_idx', 50);
+NOTICE:  rebalance: split 1 posting list(s), reclaimed 0 retired chain(s)
+\if :discard_caches
+RESET debug_discard_caches;
+\endif
+-- With one probe, a row is found as its own nearest neighbour only if the
+-- new centroids route it to the list that holds it.
+SET prism.nprobe = 1;
+SET enable_seqscan = off;
+SELECT count(*) AS rows_routed_to_their_list
+FROM split_inval t
+WHERE t.id = (SELECT id FROM split_inval ORDER BY v <-> t.v LIMIT 1);
+ rows_routed_to_their_list 
+---------------------------
+                       200
+(1 row)
+
+RESET enable_seqscan;
+RESET prism.nprobe;
+DROP TABLE split_inval;
 -- A split finds a HOT-updated row through its chain. Updating a column the
 -- index does not cover, then vacuuming, turns the row's original TID into a
 -- redirect with no tuple behind it, and that TID is what its posting entry

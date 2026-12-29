@@ -628,6 +628,44 @@ INSERT INTO cache_t80
 SELECT refcount, round(usage::numeric, 4) AS usage
 FROM rabitq_params_cache() WHERE dim = 80;
 
+-- The rotated global mean must outlive a relcache invalidation during an
+-- insert. Reading an out-of-line value opens its TOAST relation, and taking
+-- that lock can process an invalidation that frees the index's cached copy;
+-- routing with freed memory found no leaf ("no leaf partition found for an
+-- insert into index"). debug_discard_caches = 1 resets the caches at every
+-- such point, which makes this deterministic on builds that support it
+-- (standard assertion-enabled builds); elsewhere it only checks the path.
+SELECT max_val::int > 0 AS discard_caches FROM pg_settings
+    WHERE name = 'debug_discard_caches' \gset
+CREATE TABLE inval_tgt (id int PRIMARY KEY, v vec16(1024));
+ALTER TABLE inval_tgt ALTER COLUMN v SET STORAGE PLAIN;
+INSERT INTO inval_tgt
+SELECT g, (SELECT array_agg(sin(g * 0.37 + d)) FROM generate_series(1, 1024) d)::vec16(1024)
+FROM generate_series(1, 2000) g;
+-- Centroid compression is what routes with the mean, so pin it on.
+CREATE INDEX inval_tgt_ix ON inval_tgt USING prism (v vec16_cosine_ops)
+    WITH (centroid_compression = on);
+CREATE TABLE inval_src (id int, v vec16(1024));
+ALTER TABLE inval_src ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO inval_src
+SELECT 10000 + g, (SELECT array_agg(cos(g * 0.53 + d)) FROM generate_series(1, 1024) d)::vec16(1024)
+FROM generate_series(1, 20) g;
+-- The source really is out of line, so the insert below reads TOAST.
+SELECT pg_relation_size(reltoastrelid) > 0 AS source_toasted
+    FROM pg_class WHERE oid = 'inval_src'::regclass;
+\if :discard_caches
+SET debug_discard_caches = 1;
+\endif
+INSERT INTO inval_tgt SELECT id, v FROM inval_src;
+\if :discard_caches
+RESET debug_discard_caches;
+\endif
+-- Every new row is in the index.
+SELECT count(DISTINCT tid) AS indexed_new_rows
+FROM prism_tids_clusters(
+    'inval_tgt_ix', (SELECT array_agg(ctid) FROM inval_tgt WHERE id > 10000));
+DROP TABLE inval_tgt, inval_src;
+
 -- A metapage flag this binary does not know means a newer version wrote the
 -- index, possibly in a layout this one would misread. Every entry point
 -- refuses it: scans and maintenance through the relcache entry, and the
