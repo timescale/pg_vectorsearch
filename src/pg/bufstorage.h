@@ -37,9 +37,16 @@ typedef struct VsPgStorage
 	Relation  rel;		/* table relation for rerank (NULL during build) */
 	Snapshot  snapshot; /* the scan's; rerank fetches heap rows under it */
 	Buffer	  cur_buf;
-	DistanceMetric metric;	   /* distance metric for reranking */
-	bool		   build_mode; /* skip per-page WAL during build */
-	uint32_t	   read_count; /* debug: total page reads */
+	/*
+	 * The open write's generic WAL record and the registered copy of the page
+	 * the caller edits (see pg_begin_write). NULL outside a write and during a
+	 * build, which edits the buffer directly.
+	 */
+	struct GenericXLogState *xlog;
+	Page					 xlog_page;
+	DistanceMetric			 metric;	 /* distance metric for reranking */
+	bool					 build_mode; /* skip per-page WAL during build */
+	uint32_t				 read_count; /* debug: total page reads */
 	/* Index size when a range was first prefetched, 0 before that. */
 	BlockNumber prefetch_nblocks;
 	/* Column type, from the opclass; rerank reads the heap attribute through

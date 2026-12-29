@@ -197,6 +197,8 @@ pg_release_page(VsStorage *self, BlockNumber blkno)
 	VsPgStorage *s = PG_STORAGE(self);
 
 	(void)blkno;
+	/* A page opened for writing must be committed, not released. */
+	Assert(s->xlog == NULL);
 	UnlockReleaseBuffer(s->cur_buf);
 	s->cur_buf = InvalidBuffer;
 }
@@ -282,16 +284,51 @@ pg_prefetch_range(VsStorage *self, BlockNumber blkno, uint32_t nblocks)
  * Write path
  * ---------------------------------------------------------------- */
 
+/*
+ * Writes outside a build go through one generic WAL record per page.
+ * write_page and new_page lock the buffer, start the record and register the
+ * page, then hand the caller the registered copy (the "image") to edit, never
+ * the shared buffer. commit_page finishes the record: GenericXLogFinish
+ * compares the image with the untouched buffer and, inside one critical
+ * section, copies the image into the buffer and logs the bytes that changed.
+ * So an ERROR in the caller can never leave a partial edit in the buffer: the
+ * image is discarded with the transaction's memory, the buffer is as it was
+ * logged, and the next write diffs against what a standby also holds.
+ *
+ * A new page is registered with GENERIC_XLOG_FULL_IMAGE: its old content is
+ * uninitialised, so there is nothing meaningful to diff against. PostgreSQL's
+ * usual full_page_writes rules still apply on top of that.
+ *
+ * The record must outlive any working context the caller switches to or
+ * resets while the page is open, so it is allocated in the (sub)transaction's
+ * context; an ERROR frees it with that (sub)transaction. During a build, pages
+ * are edited in place and covered by log_newpage_range() at the end instead.
+ */
+static Page
+pg_begin_write(VsPgStorage *s, Buffer buf, int flags)
+{
+	s->cur_buf = buf;
+	if (s->build_mode)
+		return BufferGetPage(buf);
+
+	MemoryContext old = MemoryContextSwitchTo(CurTransactionContext);
+
+	s->xlog = GenericXLogStart(s->index);
+	MemoryContextSwitchTo(old);
+	s->xlog_page = GenericXLogRegisterBuffer(s->xlog, buf, flags);
+	return s->xlog_page;
+}
+
 static Page
 pg_write_page(VsStorage *self, BlockNumber blkno)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
+	Assert(s->cur_buf == InvalidBuffer);
+
 	Buffer buf = ReadBuffer(s->index, blkno);
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-	s->cur_buf = buf;
-
-	return BufferGetPage(buf);
+	return pg_begin_write(s, buf, 0);
 }
 
 static Page
@@ -299,14 +336,14 @@ pg_new_page(VsStorage *self, BlockNumber *blkno_out)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
+	Assert(s->cur_buf == InvalidBuffer);
+
 	Buffer buf = ReadBufferExtended(
 			s->index, MAIN_FORKNUM, P_NEW, RBM_NORMAL, NULL);
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 
 	*blkno_out = BufferGetBlockNumber(buf);
-	s->cur_buf = buf;
-
-	return BufferGetPage(buf);
+	return pg_begin_write(s, buf, GENERIC_XLOG_FULL_IMAGE);
 }
 
 static void
@@ -315,6 +352,8 @@ pg_commit_page(VsStorage *self, BlockNumber blkno)
 	VsPgStorage *s = PG_STORAGE(self);
 
 	(void)blkno;
+	Assert(s->cur_buf != InvalidBuffer);
+	Assert(s->build_mode || s->xlog != NULL);
 
 	if (s->build_mode)
 	{
@@ -326,21 +365,25 @@ pg_commit_page(VsStorage *self, BlockNumber blkno)
 	{
 		/*
 		 * prism pages store their data in the content area between pd_lower
-		 * and pd_upper — the region PostgreSQL treats as the free "hole" and
-		 * omits from standard-layout full-page images (GenericXLog assumes the
-		 * standard layout). Cover the hole (pd_lower = pd_upper) before
-		 * logging so the entire page is preserved; prism never reads
-		 * pd_lower back (scans locate data via PageGetContents /
-		 * pd_special, and centroid pages derive their metadata cursor from
-		 * entry_count -- see prism_centroid_meta_end, which exists because of
-		 * this overwrite).
+		 * and pd_upper -- the region PostgreSQL treats as the free "hole":
+		 * generic WAL omits it from the logged image and zeroes it on finish
+		 * and redo. Cover the hole (pd_lower = pd_upper) on the edited image
+		 * so the entire page is preserved; prism never reads pd_lower back
+		 * (scans locate data via PageGetContents / pd_special, and centroid
+		 * pages derive their metadata cursor from entry_count -- see
+		 * prism_centroid_meta_end, which exists because of this overwrite).
+		 *
+		 * The buffer may still have a hole (a page last written by a build).
+		 * Generic WAL then logs the newly covered range in full, so the first
+		 * write to such a page logs most of it; later writes log only the
+		 * change.
 		 */
-		PageHeader ph = (PageHeader)BufferGetPage(s->cur_buf);
-		ph->pd_lower  = ph->pd_upper;
+		PageHeader ph = (PageHeader)s->xlog_page;
 
-		GenericXLogState *state = GenericXLogStart(s->index);
-		GenericXLogRegisterBuffer(state, s->cur_buf, GENERIC_XLOG_FULL_IMAGE);
-		GenericXLogFinish(state);
+		ph->pd_lower = ph->pd_upper;
+		GenericXLogFinish(s->xlog);
+		s->xlog		 = NULL;
+		s->xlog_page = NULL;
 	}
 
 	UnlockReleaseBuffer(s->cur_buf);
@@ -791,6 +834,8 @@ vs_pg_storage_init(
 	s->snapshot			= NULL;
 	s->build_mode		= false;
 	s->cur_buf			= InvalidBuffer;
+	s->xlog				= NULL;
+	s->xlog_page		= NULL;
 	s->metric			= metric;
 	s->read_count		= 0;
 	s->prefetch_nblocks = 0;

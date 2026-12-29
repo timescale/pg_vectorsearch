@@ -7,6 +7,7 @@
 
 #include <math.h>
 
+#include "core/injection.h"
 #include "core/memory.h"
 #include "index/posting_insert.h"
 
@@ -154,6 +155,8 @@ prism_posting_insert_one(
 			op->live_count			   = live + 1;
 			head_updated			   = true;
 		}
+		/* Tests: an ERROR here must leave the page as it was logged. */
+		VS_INJECTION_POINT("prism-insert-edited");
 		vs_storage_commit_page(storage, tail_blkno);
 	}
 	else
