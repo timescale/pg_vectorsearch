@@ -7,7 +7,7 @@
  * Read path:  ReadBuffer + LockBuffer(SHARE) -> return page
  *             UnlockReleaseBuffer on release
  *
- * Write path: ReadBufferExtended(P_NEW) + exclusive lock
+ * Write path: ExtendBufferedRel(EB_LOCK_FIRST), under the extension lock
  *             GenericXLogStart/RegisterBuffer/Finish for WAL
  *             Commit releases buffer
  */
@@ -299,9 +299,15 @@ pg_new_page(VsStorage *self, BlockNumber *blkno_out)
 {
 	VsPgStorage *s = PG_STORAGE(self);
 
-	Buffer buf = ReadBufferExtended(
-			s->index, MAIN_FORKNUM, P_NEW, RBM_NORMAL, NULL);
-	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	/*
+	 * Extend under the relation extension lock. ReadBufferExtended(P_NEW)
+	 * skips that lock and leaves serializing extension to the caller, but
+	 * inserts into different lists only hold their own list's lock, so two
+	 * backends could extend the index at once. EB_LOCK_FIRST hands the new
+	 * page back already exclusively locked.
+	 */
+	Buffer buf = ExtendBufferedRel(
+			BMR_REL(s->index), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
 
 	*blkno_out = BufferGetBlockNumber(buf);
 	s->cur_buf = buf;

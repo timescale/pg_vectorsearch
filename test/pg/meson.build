@@ -198,6 +198,28 @@ else
       is_parallel: false,
       protocol: 'tap',
     )
+
+    # Concurrent inserts that extend the index at the same time. Timing-
+    # dependent, so it stresses the race rather than pinning one interleaving.
+    test('tap_concurrent_extend',
+      find_program(meson.current_source_dir() / 't' / 'run-tap.sh'),
+      args: [
+        meson.current_source_dir() / 't' / '004_concurrent_extend.pl',
+      ],
+      env: {
+        'PG_PERL_DIR': pg_perl_dir,
+        'PATH': pg_bindir + ':' + run_command(
+          'sh', '-c', 'echo $PATH', check: true).stdout().strip(),
+        'PG_REGRESS': pg_pkglibdir / 'pgxs' / 'src' / 'test' / 'regress'
+                      / 'pg_regress',
+        'TESTDATADIR': meson.current_build_dir() / 'tmp_check_extend',
+        'TESTLOGDIR': meson.current_build_dir() / 'tap_log_extend',
+      },
+      depends: [pgvs_ext_so],
+      timeout: 300,
+      is_parallel: false,
+      protocol: 'tap',
+    )
   else
     message('skipping TAP tests (perl / PostgreSQL::Test unavailable, or '
             + 'tap_tests=disabled)')
