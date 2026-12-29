@@ -9,19 +9,27 @@
 
 #include "index/stage_shortlisting.h"
 
-static const PrismTuple *
+static PrismTuple *
 shortlisting_take(PrismStage *stage)
 {
 	PrismShortlisting *shortlisting = (PrismShortlisting *)stage;
 
 	if (!shortlisting->selected)
 	{
+		PrismQueryStats *stats	 = stage->estate->stats;
+		uint64_t		 started = prism_now_ns();
+
 		shortlisting->tuples = prism_candidate_store_take_unique(
 				shortlisting->store,
 				shortlisting->pool > 0 ? shortlisting->pool : UINT32_MAX,
 				shortlisting->sorted ? PRISM_TAKE_SORTED : 0,
 				&shortlisting->ntuples);
 		shortlisting->selected = true;
+		if (stats != NULL)
+		{
+			stats->shortlisted = shortlisting->ntuples;
+			stats->posting_ns += prism_now_ns() - started;
+		}
 	}
 
 	if (shortlisting->next == shortlisting->ntuples)
@@ -47,11 +55,13 @@ static const PrismStageOps shortlisting_ops = {
 };
 
 void
-prism_shortlisting_init(PrismShortlisting *shortlisting, VsMemCtx memctx)
+prism_shortlisting_init(
+		PrismShortlisting *shortlisting, PrismExecState *estate)
 {
 	memset(shortlisting, 0, sizeof(*shortlisting));
-	shortlisting->base.ops = &shortlisting_ops;
-	shortlisting->store	   = prism_candidate_store_create(memctx);
+	shortlisting->base.ops	  = &shortlisting_ops;
+	shortlisting->base.estate = estate;
+	shortlisting->store		  = prism_candidate_store_create(estate->memctx);
 }
 
 void

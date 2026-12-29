@@ -15,21 +15,23 @@ TEST_MEMCTX_FIXTURE();
 
 typedef struct Rig
 {
-	VsMemCtx		  memctx;
+	PrismExecState	  estate;
 	PrismShortlisting shortlisting;
 } Rig;
 
 static void
 rig_open(Rig *r)
 {
-	r->memctx = vs_memctx_create(NULL, "shortlisting test");
-	prism_shortlisting_init(&r->shortlisting, r->memctx);
+	r->estate = (PrismExecState){
+			.memctx = vs_memctx_create(NULL, "shortlisting test"),
+	};
+	prism_shortlisting_init(&r->shortlisting, &r->estate);
 }
 
 static void
 rig_close(Rig *r)
 {
-	vs_memctx_delete(r->memctx);
+	vs_memctx_delete(r->estate.memctx);
 }
 
 static PrismTuple
@@ -205,5 +207,21 @@ TEST(shortlisting_reset_empties_it)
 
 	prism_stage_reset(&r.shortlisting.base);
 	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "it is empty");
+	rig_close(&r);
+}
+
+TEST(shortlisting_records_how_many_it_returned)
+{
+	Rig				r;
+	PrismTuple		tuples[20];
+	PrismQueryStats stats = {0};
+
+	ascending(tuples, 20);
+	rig_open(&r);
+	r.estate.stats = &stats;
+	prism_shortlisting_begin(&r.shortlisting, tuples, 20, 10, false);
+	prism_stage_take(&r.shortlisting.base);
+
+	ASSERT_EQ(10, stats.shortlisted, "the size of the shortlist");
 	rig_close(&r);
 }

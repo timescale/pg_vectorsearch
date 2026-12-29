@@ -51,4 +51,43 @@ vs_memctx_delete_ptr(VsMemCtx *ctx)
 			vs_memctx_create(CurrentMemoryContext, #name)
 #endif
 
+/* The size a growing array starts at. */
+#define VS_ARRAY_MIN_CAPACITY 64
+
+/*
+ * Make sure that a growing array has room for `need` elements, and return
+ * it. That does nothing when there is room already. Otherwise the array
+ * moves to a new address with its contents, and at least doubles in size,
+ * so adding elements one at a time stays cheap. Its memory belongs to
+ * memctx.
+ */
+static inline void *
+vs_array_ensure_capacity(
+		VsMemCtx  memctx,
+		void	 *items,
+		uint32_t *capacity,
+		uint32_t  need,
+		size_t	  elem_size)
+{
+	if (need <= *capacity)
+		return items;
+
+	uint32_t grown = *capacity * 2;
+
+	if (grown < VS_ARRAY_MIN_CAPACITY)
+		grown = VS_ARRAY_MIN_CAPACITY;
+	if (grown < need)
+		grown = need;
+
+	/* A reallocation in standalone takes from the current context. */
+	VsMemCtx caller_ctx = vs_memctx_switch(memctx);
+
+	items = items == NULL ? vs_alloc((size_t)grown * elem_size)
+						  : vs_realloc(items, (size_t)grown * elem_size);
+	vs_memctx_switch(caller_ctx);
+
+	*capacity = grown;
+	return items;
+}
+
 #endif /* VS_MEMORY_H */
