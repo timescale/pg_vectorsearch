@@ -669,8 +669,9 @@ scan_clusters(
 }
 
 /*
- * Shortlist the scored tuples and copy the result, at most `pool` tuples,
- * into the candidate buffer. A pool of 0 keeps them all.
+ * Shortlist the scored tuples, at most `pool` of them, or all when it is 0.
+ * Returns how many there are. The rerank takes them from the stage. Without
+ * a rerank they are copied into the candidate buffer here.
  */
 static uint32_t
 take_candidates(PrismQueryState *qs, uint32_t pool)
@@ -700,15 +701,24 @@ take_candidates(PrismQueryState *qs, uint32_t pool)
 		vs_memctx_switch(caller_ctx);
 	}
 
-	prism_shortlisting_begin(
-			&qs->shortlisting, scored, nscored, pool, !qs->can_rerank);
+	/* Without a rerank the tuples are the result, so they have to come at
+	 * the nearest of their distances. */
+	PrismShortlistOrder order = PRISM_SHORTLIST_BY_DISTANCE;
+
+	if (qs->can_rerank)
+		order = vs_storage_reranks_by_id(qs->index->posting_storage)
+					  ? PRISM_SHORTLIST_BY_ID
+					  : PRISM_SHORTLIST_UNORDERED;
+	prism_shortlisting_begin(&qs->shortlisting, scored, nscored, pool, order);
+	qs->ncandidates = qs->shortlisting.ntuples;
+	if (qs->can_rerank)
+		return qs->ncandidates;
 
 	uint32_t		  ncands = 0;
 	const PrismTuple *tuple;
 
 	while ((tuple = prism_stage_take(&qs->shortlisting.base)) != NULL)
 		qs->candidates[ncands++] = *tuple;
-	qs->ncandidates = ncands;
 	return ncands;
 }
 
@@ -925,46 +935,57 @@ run_search(PrismQueryState *qs, uint32_t *ntuples)
 	return qs->candidates;
 }
 
+/*
+ * Rerank the shortlist into the candidate buffer, and move the nearest k to
+ * the front, nearest first. Returns how many rows the result has.
+ */
+static uint32_t
+rerank_candidates(PrismQueryState *qs)
+{
+	VsRerank *rerank = vs_storage_rerank_begin(
+			qs->index->posting_storage,
+			qs->query_buf,
+			qs->index->dim,
+			&qs->shortlisting.base);
+	const PrismTuple *tuple;
+	uint32_t		  n = 0;
+
+	/* A vector without a direction has no cosine distance (NaN), and
+	 * cannot be ranked. */
+	while ((tuple = vs_storage_rerank_next(rerank)) != NULL)
+		if (tuple->distance < INFINITY)
+			qs->candidates[n++] = *tuple;
+	vs_storage_rerank_end(rerank);
+
+	if (!qs->collect_ties)
+		return vs_topk_tuples_sort_nearest(qs->candidates, n, qs->k);
+
+	/*
+	 * The caller breaks ties on a column the index cannot see, and can only
+	 * order rows it is given. So it gets every row that ties with the k-th.
+	 */
+	vs_topk_tuples_sort_nearest(qs->candidates, n, n);
+	return vs_topk_ties_at(qs->candidates, n, qs->k);
+}
+
 /* Rerank the candidates and pick the rows of the result. */
 static void
 rank_candidates(
 		PrismQueryState *qs, const PrismTuple *candidates, uint32_t ncands)
 {
-	uint32_t   k		= qs->k;
-	VsStorage *ps		= qs->index->posting_storage;
-	uint64_t   t_rerank = prism_query_now_ns();
+	uint32_t k		  = qs->k;
+	uint64_t t_rerank = prism_query_now_ns();
 
 	/* Rerank with exact distances if enabled and storage supports it */
 	if (qs->can_rerank && ncands > 0)
-	{
-		qs->nresults = vs_storage_rerank(
-				ps,
-				qs->query_buf,
-				qs->index->dim,
-				candidates,
-				ncands,
-				k,
-				qs->collect_ties,
-				qs->result_order,
-				qs->result_dists);
-		/*
-		 * A rerank returns the survivors of its own threshold, which can
-		 * exceed k where candidates tie at the k-th distance. Under
-		 * keep_ties that run is the point: the caller breaks the tie on
-		 * a column the index cannot see, and can only order rows it is
-		 * given. Otherwise nothing above can use them, so clamp.
-		 */
-		if (!qs->collect_ties && qs->nresults > k)
-			qs->nresults = k;
-	}
+		qs->nresults = rerank_candidates(qs);
 	else
-	{
 		qs->nresults = ncands < k ? ncands : k;
-		for (uint32_t i = 0; i < qs->nresults; i++)
-		{
-			qs->result_order[i] = i;
-			qs->result_dists[i] = candidates[i].distance;
-		}
+
+	for (uint32_t i = 0; i < qs->nresults; i++)
+	{
+		qs->result_order[i] = i;
+		qs->result_dists[i] = candidates[i].distance;
 	}
 
 #ifndef NDEBUG
@@ -1054,7 +1075,7 @@ prism_query_begin(
 	qs->k			 = k;
 	qs->nprobe		 = nprobe;
 	qs->mode		 = mode;
-	qs->can_rerank	 = rerank && ps != NULL && ps->ops->rerank != NULL;
+	qs->can_rerank	 = rerank && ps != NULL && vs_storage_can_rerank(ps);
 	qs->collect_ties = keep_ties && qs->can_rerank;
 	qs->stats		 = stats;
 	qs->searched	 = false;

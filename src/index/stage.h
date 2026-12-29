@@ -24,10 +24,14 @@ typedef struct PrismStage PrismStage;
 typedef struct PrismStageOps
 {
 	/*
-	 * Return the next tuple, or NULL when there are no more. The tuple is
-	 * valid until the next call on the stage.
+	 * Return the next tuple, or NULL when there are no more.
+	 *
+	 * The tuple is not a copy. It belongs to the candidate store, which
+	 * keeps it in place until the stages are reset for the next query. The
+	 * caller may hold on to the pointer until then, and may change the
+	 * distance and the error of the tuple, but not its id.
 	 */
-	const PrismTuple *(*take)(PrismStage *stage);
+	PrismTuple *(*take)(PrismStage *stage);
 
 	/* Drop all tuples, so that the stage can be used for a new query. */
 	void (*reset)(PrismStage *stage);
@@ -39,7 +43,7 @@ struct PrismStage
 	const PrismStageOps *ops;
 };
 
-static inline const PrismTuple *
+static inline PrismTuple *
 prism_stage_take(PrismStage *stage)
 {
 	return stage->ops->take(stage);

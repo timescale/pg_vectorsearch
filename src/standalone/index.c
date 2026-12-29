@@ -135,88 +135,47 @@ aps_extend(VsStorage *self, uint32_t npages)
 	return start;
 }
 
-static uint32_t
-aps_rerank(
-		VsStorage		 *self,
-		const float		 *query,
-		Dimension		  dim,
-		const PrismTuple *candidates,
-		uint32_t		  count,
-		uint32_t		  keep,
-		bool			  keep_ties,
-		uint32_t		 *out_indices,
-		Distance		 *out_distances)
+static VsRerank *
+aps_rerank_begin(
+		VsStorage *self, const float *query, Dimension dim, PrismStage *source)
 {
 	ArrayPageStorage *s = (ArrayPageStorage *)self;
 
-	if (s->all_vectors == NULL || count == 0)
-		return 0;
+	s->rerank = (ArrayRerank){
+			.base	= {.storage = self},
+			.query	= query,
+			.dim	= dim,
+			.source = source,
+	};
+	return &s->rerank.base;
+}
 
-	vs_topk_reset_to_k(&s->rerank_topk, keep);
-	s->rerank_topk.keep_ties = keep_ties;
+static PrismTuple *
+aps_rerank_next(VsRerank *base)
+{
+	ArrayRerank		 *rerank = (ArrayRerank *)base;
+	ArrayPageStorage *s		 = (ArrayPageStorage *)base->storage;
+	PrismTuple		 *tuple;
 
-	for (uint32_t i = 0; i < count; i++)
-	{
-		Distance d;
-		if (candidates[i].error == 0.0f)
-		{
-			d = candidates[i].distance;
-		}
-		else
-		{
-			uint32_t vid = prism_posting_decode_vector_id(candidates[i].id);
-			if (vid < s->nvecs)
-			{
-				const float *vec = s->all_vectors + (size_t)vid * dim;
-				d				 = vs_l2_distance_squared(query, vec, dim);
-			}
-			else
-			{
-				d = candidates[i].distance;
-			}
-		}
+	if (s->all_vectors == NULL ||
+		(tuple = prism_stage_take(rerank->source)) == NULL)
+		return NULL;
 
-		vs_topk_insert(&s->rerank_topk, d, 0.0f, (uint64_t)i);
-	}
+	uint32_t vid = prism_posting_decode_vector_id(tuple->id);
 
-	/* Extraction writes every threshold survivor before capping to
-	 * keep, and candidates tied at the keep-th distance can push the
-	 * survivors past the preallocated entries. Grow from the index's
-	 * own context -- the current one belongs to the query, which dies
-	 * before the index -- and double so the superseded buffers an
-	 * arena retains until teardown stay linear in the largest size. */
-	if (s->rerank_topk.cand_count > s->rerank_cap)
-	{
-		while (s->rerank_cap < s->rerank_topk.cand_count)
-			s->rerank_cap *= 2;
-		s->rerank_entries = vs_memctx_alloc(
-				s->memctx, (size_t)s->rerank_cap * sizeof(PrismTuple));
-	}
+	if (tuple->error != 0.0f && vid < s->nvecs)
+		tuple->distance = vs_l2_distance_squared(
+				rerank->query,
+				s->all_vectors + (size_t)vid * rerank->dim,
+				rerank->dim);
+	tuple->error = 0.0f;
+	return tuple;
+}
 
-	/* The capped extract narrows with a quickselect instead of sorting
-	 * every survivor, so it stays the default. It cuts at keep though,
-	 * which would undo keep_ties, so a tied run extracts uncapped and
-	 * is trimmed to the run instead. */
-	uint32_t nresults;
-	if (keep_ties)
-	{
-		vs_topk_extract_sorted_unique(
-				&s->rerank_topk, s->rerank_entries, &nresults);
-		nresults = vs_topk_ties_at(s->rerank_entries, nresults, keep);
-	}
-	else
-	{
-		vs_topk_extract_sorted_capped(
-				&s->rerank_topk, s->rerank_entries, &nresults, keep);
-	}
-
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		out_indices[i]	 = (uint32_t)s->rerank_entries[i].id;
-		out_distances[i] = s->rerank_entries[i].distance;
-	}
-
-	return nresults;
+static void
+aps_rerank_end(VsRerank *base)
+{
+	(void)base;
 }
 
 static const VsStorageOps array_page_storage_ops = {
@@ -226,7 +185,9 @@ static const VsStorageOps array_page_storage_ops = {
 		.new_page	  = aps_new_page,
 		.commit_page  = aps_commit_page,
 		.extend		  = aps_extend,
-		.rerank		  = aps_rerank,
+		.rerank_begin = aps_rerank_begin,
+		.rerank_next  = aps_rerank_next,
+		.rerank_end	  = aps_rerank_end,
 };
 
 /* ----------------------------------------------------------------
@@ -852,11 +813,6 @@ prism_index_build(
 		idx->posting_storage.all_vectors = idx->all_vectors;
 		idx->posting_storage.nvecs		 = idx->nvecs;
 		idx->posting_storage.metric		 = idx->base.metric;
-		uint32_t rerank_cap				 = 256;
-		vs_topk_init(&idx->posting_storage.rerank_topk, rerank_cap);
-		idx->posting_storage.rerank_entries = vs_alloc(
-				rerank_cap * sizeof(PrismTuple));
-		idx->posting_storage.rerank_cap = rerank_cap;
 
 		return idx;
 	}
@@ -1052,13 +1008,6 @@ prism_index_build(
 	idx->posting_storage.nvecs		 = idx->nvecs;
 	idx->posting_storage.metric		 = idx->base.metric;
 
-	/* Pre-allocate rerank buffers */
-	uint32_t rerank_cap = 256;
-	vs_topk_init(&idx->posting_storage.rerank_topk, rerank_cap);
-	idx->posting_storage.rerank_entries = vs_alloc(
-			rerank_cap * sizeof(PrismTuple));
-	idx->posting_storage.rerank_cap = rerank_cap;
-
 	return idx;
 }
 
@@ -1067,8 +1016,6 @@ prism_index_destroy(PrismIndex *idx)
 {
 	if (idx == NULL)
 		return;
-
-	vs_topk_cleanup(&idx->posting_storage.rerank_topk);
 
 	/* Deleting the memory context frees idx and all owned data. */
 	vs_memctx_delete(idx->memctx);

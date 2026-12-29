@@ -263,6 +263,24 @@ SELECT count(*) AS results FROM (
 RESET enable_seqscan;
 DROP TABLE rerank_invisible;
 
+-- Ending a rerank releases the buffers that it has read ahead, also when it
+-- has not returned all rows. PostgreSQL would warn about one left pinned.
+CREATE FUNCTION rerank_some(regclass, int) RETURNS int
+    AS '$libdir/pgvs_test_helpers', 'vs_test_rerank_some'
+    LANGUAGE C STRICT;
+CREATE TABLE rerank_early (v vec32(32)) WITH (autovacuum_enabled = false);
+INSERT INTO rerank_early
+    SELECT array_fill(i::real, ARRAY[32])::vec32
+    FROM generate_series(1, 2000) i;
+CREATE INDEX idx_rerank_early ON rerank_early USING prism (v)
+    WITH (nlist = 1, centroid_fastscan = off);
+SELECT rerank_some('idx_rerank_early', 0) AS none,
+       rerank_some('idx_rerank_early', 1) AS one,
+       rerank_some('idx_rerank_early', 500) AS some,
+       rerank_some('idx_rerank_early', 5000) AS every_row;
+DROP TABLE rerank_early;
+DROP FUNCTION rerank_some(regclass, int);
+
 -- Cleanup
 DROP TABLE rerank_test;
 

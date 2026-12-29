@@ -41,9 +41,11 @@ typedef struct PrismCandidateStoreOps
 	 * cheaper, and enough for a caller that reranks the tuples. With it,
 	 * the tuples are sorted and an id comes with its nearest candidate.
 	 *
-	 * The tuples are valid until the next call on the store.
+	 * The tuples stay in the store, which does not move them again, so
+	 * they are valid until it is reset. The caller may change them, except
+	 * for their ids, which the store uses to recognize duplicates.
 	 */
-	const PrismTuple *(*take_unique)(
+	PrismTuple *(*take_unique)(
 			PrismCandidateStore *store,
 			uint32_t			 max_unique,
 			uint32_t			 flags,
@@ -69,7 +71,7 @@ prism_candidate_store_put(
 	store->ops->put(store, tuples, ntuples);
 }
 
-static inline const PrismTuple *
+static inline PrismTuple *
 prism_candidate_store_take_unique(
 		PrismCandidateStore *store,
 		uint32_t			 max_unique,

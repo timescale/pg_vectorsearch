@@ -19,15 +19,19 @@
 
 #include <access/generic_xlog.h>
 #include <access/relation.h>
+#include <access/tableam.h>
 #include <catalog/pg_am_d.h>
 #include <commands/defrem.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <storage/bufmgr.h>
 #include <utils/inval.h>
+#include <utils/snapmgr.h>
 #include <utils/tuplestore.h>
 
 #include "index/centroid_page.h"
+#include "index/posting_page.h"
+#include "index/stage.h"
 #include "pg/amcache.h"
 #include "pg/bufstorage.h"
 #include "pg/meta.h"
@@ -227,4 +231,88 @@ vs_test_set_meta_flags(PG_FUNCTION_ARGS)
 	relation_close(index, ShareUpdateExclusiveLock);
 
 	PG_RETURN_VOID();
+}
+
+/* A stage that returns every row of a table. */
+typedef struct TableStage
+{
+	PrismStage	base;
+	PrismTuple *tuples;
+	uint32_t	ntuples;
+	uint32_t	next;
+} TableStage;
+
+static PrismTuple *
+table_stage_take(PrismStage *stage)
+{
+	TableStage *table = (TableStage *)stage;
+
+	if (table->next == table->ntuples)
+		return NULL;
+	return &table->tuples[table->next++];
+}
+
+static const PrismStageOps table_stage_ops = {.take = table_stage_take};
+
+/*
+ * Start to rerank the rows of a table, and end after at most the given
+ * number of them. Returns how many came. A buffer that was read ahead and
+ * is still pinned at the end makes PostgreSQL print a warning.
+ */
+PG_FUNCTION_INFO_V1(vs_test_rerank_some);
+
+Datum
+vs_test_rerank_some(PG_FUNCTION_ARGS)
+{
+	Relation  index = open_prism_index(PG_GETARG_OID(0), AccessShareLock);
+	Relation  heap = relation_open(index->rd_index->indrelid, AccessShareLock);
+	int32	  limit	   = PG_GETARG_INT32(1);
+	Snapshot  snapshot = GetActiveSnapshot();
+	Dimension dim =
+			(Dimension)TupleDescAttr(RelationGetDescr(index), 0)->atttypmod;
+	uint32_t   capacity = 1024;
+	TableStage stage	= {.base.ops = &table_stage_ops};
+
+	stage.tuples = palloc(capacity * sizeof(PrismTuple));
+
+	TupleTableSlot *slot = table_slot_create(heap, NULL);
+#if PG_VERSION_NUM >= 190000
+	TableScanDesc scan = table_beginscan(heap, snapshot, 0, NULL, SO_NONE);
+#else
+	TableScanDesc scan = table_beginscan(heap, snapshot, 0, NULL);
+#endif
+
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		if (stage.ntuples == capacity)
+		{
+			capacity *= 2;
+			stage.tuples =
+					repalloc(stage.tuples, capacity * sizeof(PrismTuple));
+		}
+		stage.tuples[stage.ntuples++] = (PrismTuple){
+				.id	   = prism_posting_encode_tid(&slot->tts_tid),
+				.error = 1.0f,
+		};
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+
+	VsPgStorage storage;
+	vs_pg_storage_init(&storage, index, NULL, DISTANCE_L2);
+	vs_pg_storage_set_rel(&storage, heap, snapshot);
+
+	float	 *query = palloc0(dim * sizeof(float));
+	VsRerank *rerank =
+			vs_storage_rerank_begin(&storage.base, query, dim, &stage.base);
+	int32 n = 0;
+
+	while (n < limit && vs_storage_rerank_next(rerank) != NULL)
+		n++;
+	vs_storage_rerank_end(rerank);
+
+	relation_close(heap, AccessShareLock);
+	relation_close(index, AccessShareLock);
+
+	PG_RETURN_INT32(n);
 }

@@ -41,6 +41,14 @@ typedef struct PrismClusterList
 /* ----------------------------------------------------------------
  * Array-backed page storage for centroid pages
  * ---------------------------------------------------------------- */
+typedef struct ArrayRerank
+{
+	VsRerank	 base; /* must be first */
+	const float *query;
+	Dimension	 dim;
+	PrismStage	*source;
+} ArrayRerank;
+
 typedef struct ArrayPageStorage
 {
 	VsStorage base; /* must be first */
@@ -53,9 +61,7 @@ typedef struct ArrayPageStorage
 	const float	   *all_vectors; /* for reranking (NULL if not set) */
 	uint32_t		nvecs;
 	DistanceMetric	metric;
-	VsTopK			rerank_topk;	/* pre-allocated, reset per query */
-	PrismTuple	   *rerank_entries; /* pre-allocated extraction buffer */
-	uint32_t		rerank_cap;		/* entries buffer capacity */
+	ArrayRerank		rerank; /* the current one, begun once per query */
 } ArrayPageStorage;
 
 /* ----------------------------------------------------------------

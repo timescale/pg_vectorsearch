@@ -34,6 +34,7 @@
 
 #include "algo/topk.h"
 #include "core/types.h"
+#include "index/stage.h"
 
 #ifdef VS_STANDALONE
 #include "standalone/pg_compat.h"
@@ -48,6 +49,12 @@
 #endif
 
 typedef struct VsStorage VsStorage;
+
+/* A rerank in progress. The first member of each implementation's state. */
+typedef struct VsRerank
+{
+	VsStorage *storage;
+} VsRerank;
 
 typedef struct VsStorageOps
 {
@@ -84,46 +91,48 @@ typedef struct VsStorageOps
 	BlockNumber (*extend)(VsStorage *self, uint32_t npages);
 
 	/*
-	 * Rerank candidates with exact distances.
+	 * Reranking replaces the estimated distances of tuples with exact ones,
+	 * computed from the full vectors. The three functions work like a scan:
+	 * begin starts it, next returns one tuple at a time, and end releases
+	 * what it holds, such as pinned buffers. They are NULL when the storage
+	 * has no full vectors.
 	 *
-	 * Fetches full-precision vectors and computes exact L2 for
-	 * candidates that can't be pruned by error bounds. The
-	 * implementation owns I/O strategy, vector extraction,
-	 * and distance computation.
-	 *
-	 * query and stored vectors are opaque Datums — the storage
-	 * knows the vector type and handles extraction + dispatch.
-	 *
-	 * Input:
-	 *   query              — query vector (float array)
-	 *   dim                — vector dimension
-	 *   candidates[count]  — approximate results (id encodes TID)
-	 *   keep_ties          — return the whole run of rows sharing the
-	 *                        keep-th exact distance, instead of cutting
-	 *                        it at keep. For an ORDER BY that breaks
-	 *                        ties on another column: the sort above can
-	 *                        only order rows the index hands it.
-	 *
-	 * Output:
-	 *   out_indices[]       — indices into candidates
-	 *   out_distances[]     — exact distances
-	 *
-	 * Returns: result count, sorted by distance asc. At most keep,
-	 * except under keep_ties, where a tied run at the boundary can
-	 * take it higher -- bounded by count, which is what the output
-	 * buffers are sized for. NULL pointer means reranking is not
-	 * supported.
+	 * The tuples come from a stage. The storage may take several of them
+	 * ahead, to start reading their vectors early. It reads the vectors in
+	 * the order in which the tuples come.
 	 */
-	uint32_t (*rerank)(
-			VsStorage		 *self,
-			const float		 *query,
-			Dimension		  dim,
-			const PrismTuple *candidates,
-			uint32_t		  count,
-			uint32_t		  keep,
-			bool			  keep_ties,
-			uint32_t		 *out_indices,
-			Distance		 *out_distances);
+
+	/*
+	 * Set when the tuples should come in the order of their ids, which is
+	 * the order in which the vectors are stored. That is worth a sort when
+	 * the vectors are read from disk, but not when they are in memory.
+	 */
+	bool rerank_by_id;
+
+	/*
+	 * Start to rerank the tuples of source. The query has to stay valid
+	 * until the end. So does the current memory context, which owns the
+	 * returned state.
+	 */
+	VsRerank *(*rerank_begin)(
+			VsStorage	*self,
+			const float *query,
+			Dimension	 dim,
+			PrismStage	*source);
+
+	/*
+	 * Return the next tuple, with its exact distance and an error of zero,
+	 * or NULL when there are no more. A tuple whose row is not visible to
+	 * the scan is left out. One whose row has no vector keeps its estimated
+	 * distance.
+	 *
+	 * Tuples that have an error of zero already are not fetched if they
+	 * come before all others.
+	 */
+	PrismTuple *(*rerank_next)(VsRerank *rerank);
+
+	/* May be called before next has returned all tuples. */
+	void (*rerank_end)(VsRerank *rerank);
 } VsStorageOps;
 
 struct VsStorage
@@ -192,28 +201,35 @@ vs_storage_extend(VsStorage *s, uint32_t npages)
 	return InvalidBlockNumber;
 }
 
-static inline uint32_t
-vs_storage_rerank(
-		VsStorage		 *s,
-		const float		 *query,
-		Dimension		  dim,
-		const PrismTuple *candidates,
-		uint32_t		  count,
-		uint32_t		  keep,
-		bool			  keep_ties,
-		uint32_t		 *out_indices,
-		Distance		 *out_distances)
+static inline bool
+vs_storage_can_rerank(const VsStorage *s)
 {
-	return s->ops->rerank(
-			s,
-			query,
-			dim,
-			candidates,
-			count,
-			keep,
-			keep_ties,
-			out_indices,
-			out_distances);
+	return s->ops->rerank_begin != NULL;
+}
+
+static inline bool
+vs_storage_reranks_by_id(const VsStorage *s)
+{
+	return s->ops->rerank_by_id;
+}
+
+static inline VsRerank *
+vs_storage_rerank_begin(
+		VsStorage *s, const float *query, Dimension dim, PrismStage *source)
+{
+	return s->ops->rerank_begin(s, query, dim, source);
+}
+
+static inline PrismTuple *
+vs_storage_rerank_next(VsRerank *rerank)
+{
+	return rerank->storage->ops->rerank_next(rerank);
+}
+
+static inline void
+vs_storage_rerank_end(VsRerank *rerank)
+{
+	rerank->storage->ops->rerank_end(rerank);
 }
 
 #endif /* VS_STORAGE_H */

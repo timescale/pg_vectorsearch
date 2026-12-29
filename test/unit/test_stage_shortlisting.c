@@ -5,8 +5,6 @@
  * test_stage_shortlisting.c - The shortlisting stage, alone
  */
 
-#include <stdlib.h>
-
 #include "index/stage_shortlisting.h"
 #include "vs_test.h"
 
@@ -62,15 +60,6 @@ take_ids(PrismStage *stage, uint64_t *ids, uint32_t max)
 	return n;
 }
 
-static int
-compare_ids(const void *a, const void *b)
-{
-	uint64_t x = *(const uint64_t *)a;
-	uint64_t y = *(const uint64_t *)b;
-
-	return (x > y) - (x < y);
-}
-
 TEST(shortlisting_returns_the_nearest_tuples)
 {
 	Rig		   r;
@@ -84,7 +73,8 @@ TEST(shortlisting_returns_the_nearest_tuples)
 	uint64_t ids[8];
 
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 5, 3, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 5, 3, PRISM_SHORTLIST_BY_DISTANCE);
 
 	ASSERT_EQ(3, take_ids(&r.shortlisting.base, ids, 8), "three tuples");
 	ASSERT_EQ(2, ids[0], "the nearest");
@@ -106,7 +96,8 @@ TEST(shortlisting_returns_a_replica_once_at_its_nearest)
 	const PrismTuple *tuple;
 
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 3, 0, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 3, 0, PRISM_SHORTLIST_BY_DISTANCE);
 
 	tuple = prism_stage_take(&r.shortlisting.base);
 	ASSERT_NOT_NULL(tuple, "a tuple");
@@ -121,7 +112,7 @@ TEST(shortlisting_returns_a_replica_once_at_its_nearest)
 }
 
 /* The pool counts unique tuples, so replicas do not use it up. */
-TEST(shortlisting_unordered_returns_the_nearest_unique_tuples)
+TEST(shortlisting_by_id_returns_the_nearest_unique_tuples)
 {
 	Rig		   r;
 	PrismTuple tuples[] = {
@@ -134,14 +125,60 @@ TEST(shortlisting_unordered_returns_the_nearest_unique_tuples)
 	};
 	uint64_t ids[8];
 
+	for (uint32_t i = 0; i < 6; i++)
+		tuples[i].error = 0.5f;
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 6, 3, false);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 6, 3, PRISM_SHORTLIST_BY_ID);
 
 	ASSERT_EQ(
 			3, take_ids(&r.shortlisting.base, ids, 8), "as many as the pool");
-	qsort(ids, 3, sizeof(ids[0]), compare_ids);
 	for (uint32_t i = 0; i < 3; i++)
 		ASSERT_EQ(i + 1, ids[i], "the nearest, each one once");
+	rig_close(&r);
+}
+
+TEST(shortlisting_by_id_returns_exact_tuples_first)
+{
+	Rig		   r;
+	PrismTuple tuples[6];
+	uint64_t   ids[8];
+
+	ascending(tuples, 6);
+	for (uint32_t i = 0; i < 6; i++)
+		tuples[i].error = i == 2 || i == 4 ? 0.0f : 0.5f;
+	rig_open(&r);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 6, 0, PRISM_SHORTLIST_BY_ID);
+
+	ASSERT_EQ(6, take_ids(&r.shortlisting.base, ids, 8), "all of them");
+	ASSERT_EQ(8, ids[0] + ids[1], "first the two exact ones, 3 and 5");
+	ASSERT_EQ(1, ids[2], "then the others by id");
+	ASSERT_EQ(2, ids[3], "then the others by id");
+	ASSERT_EQ(4, ids[4], "then the others by id");
+	ASSERT_EQ(6, ids[5], "then the others by id");
+	rig_close(&r);
+}
+
+TEST(shortlisting_unordered_returns_the_nearest_tuples)
+{
+	Rig		   r;
+	PrismTuple tuples[20];
+	uint64_t   ids[20];
+	uint64_t   sum = 0;
+
+	ascending(tuples, 20);
+	rig_open(&r);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 20, 4, PRISM_SHORTLIST_UNORDERED);
+
+	ASSERT_EQ(4, take_ids(&r.shortlisting.base, ids, 20), "four tuples");
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		ASSERT_TRUE(ids[i] <= 4, "from the nearest");
+		sum += ids[i];
+	}
+	ASSERT_EQ(10, sum, "each one once");
 	rig_close(&r);
 }
 
@@ -153,7 +190,8 @@ TEST(shortlisting_pool_of_zero_returns_everything)
 
 	ascending(tuples, 50);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 50, 0, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 50, 0, PRISM_SHORTLIST_BY_DISTANCE);
 
 	ASSERT_EQ(50, take_ids(&r.shortlisting.base, ids, 50), "all of them");
 	rig_close(&r);
@@ -166,7 +204,8 @@ TEST(shortlisting_returns_nothing_without_tuples)
 	rig_open(&r);
 	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "before a query");
 
-	prism_shortlisting_begin(&r.shortlisting, NULL, 0, 10, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, NULL, 0, 10, PRISM_SHORTLIST_BY_DISTANCE);
 	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "nothing scored");
 	rig_close(&r);
 }
@@ -182,11 +221,13 @@ TEST(shortlisting_begin_starts_over)
 	ascending(first, 20);
 	ascending(second, 4);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, first, 20, 10, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, first, 20, 10, PRISM_SHORTLIST_BY_DISTANCE);
 	prism_stage_take(&r.shortlisting.base);
 	prism_stage_take(&r.shortlisting.base);
 
-	prism_shortlisting_begin(&r.shortlisting, second, 4, 10, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, second, 4, 10, PRISM_SHORTLIST_BY_DISTANCE);
 	ASSERT_EQ(4, take_ids(&r.shortlisting.base, ids, 20), "the new tuples");
 	for (uint32_t i = 0; i < 4; i++)
 		ASSERT_EQ(i + 1, ids[i], "ids the last query gave come again");
@@ -200,7 +241,8 @@ TEST(shortlisting_reset_empties_it)
 
 	ascending(tuples, 20);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 20, 10, true);
+	prism_shortlisting_begin(
+			&r.shortlisting, tuples, 20, 10, PRISM_SHORTLIST_BY_DISTANCE);
 	prism_stage_take(&r.shortlisting.base);
 
 	prism_stage_reset(&r.shortlisting.base);
