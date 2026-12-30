@@ -18,37 +18,46 @@
 #include "index/candidate_store.h"
 #include "index/stage.h"
 
+typedef enum PrismShortlistOrder
+{
+	/* Nearest first */
+	PRISM_SHORTLIST_BY_DISTANCE,
+	/*
+	 * By id, for a rerank that reads the vectors in that order. Tuples
+	 * whose distance is exact come before all others, since their vectors
+	 * are not needed.
+	 */
+	PRISM_SHORTLIST_BY_ID,
+	/* No particular order, which is the cheapest */
+	PRISM_SHORTLIST_UNORDERED,
+} PrismShortlistOrder;
+
 typedef struct PrismShortlisting
 {
 	PrismStage			 base;
 	PrismCandidateStore *store;
 
-	/* How many tuples to return, or 0 for all of them */
-	uint32_t pool;
-	bool	 sorted;
-
-	/* The shortlist, made by the first take */
-	bool			  selected;
-	const PrismTuple *tuples;
-	uint32_t		  ntuples;
-	uint32_t		  next;
+	/* The shortlist, which is in the store */
+	PrismTuple *tuples;
+	uint32_t	ntuples;
+	uint32_t	next;
 } PrismShortlisting;
 
 void prism_shortlisting_init(PrismShortlisting *shortlisting, VsMemCtx memctx);
 
 /*
- * Start a query with the tuples that its search scored. The stage returns
- * the `pool` nearest of them, or all when pool is 0. They come nearest
- * first when `sorted` is set, and otherwise in no particular order.
+ * Start a query with the tuples that its search scored. This picks the
+ * `pool` nearest of them, or all when pool is 0, for the stage to return
+ * in the given order.
  *
  * The stage borrows the array and reorders it. The caller must not free it
  * before it has reset the stage.
  */
 void prism_shortlisting_begin(
-		PrismShortlisting *shortlisting,
-		PrismTuple		  *scored,
-		uint32_t		   nscored,
-		uint32_t		   pool,
-		bool			   sorted);
+		PrismShortlisting  *shortlisting,
+		PrismTuple		   *scored,
+		uint32_t			nscored,
+		uint32_t			pool,
+		PrismShortlistOrder order);
 
 #endif /* PRISM_STAGE_SHORTLISTING_H */

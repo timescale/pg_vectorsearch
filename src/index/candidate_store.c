@@ -101,7 +101,7 @@ take_new_ids(
  * out, another selection follows with twice as many, so that an array full
  * of duplicates takes only a few selections.
  */
-static const PrismTuple *
+static PrismTuple *
 array_take_unique(
 		PrismCandidateStore *base,
 		uint32_t			 max_unique,

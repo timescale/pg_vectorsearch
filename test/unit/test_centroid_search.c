@@ -57,7 +57,6 @@ static const VsStorageOps test_storage_ops = {
 		.write_page	  = NULL,
 		.new_page	  = NULL,
 		.commit_page  = NULL,
-		.rerank		  = NULL,
 };
 
 /* ----------------------------------------------------------------

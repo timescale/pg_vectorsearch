@@ -388,317 +388,246 @@ pg_extend(VsStorage *self, uint32_t npages)
 }
 
 /* ----------------------------------------------------------------
- * Rerank: fetch vectors from heap, compute exact L2
+ * Rerank: fetch vectors from heap, compute exact distances
  * ---------------------------------------------------------------- */
 
-/* Comparator for sorting candidate indices by TID block order */
-static int
-cmp_tid_order(const void *a, const void *b, void *arg)
+typedef struct PgRerank
 {
-	const PrismTuple *cands = arg;
+	VsRerank		base;
+	const float	   *query;
+	PrismStage	   *source;
+	Vec32Access		input; /* reads the vector, and widens a vec16 one */
+	TupleTableSlot *slot;
 
-	/* Encoded ids are (block << 16) | offset — strictly monotonic in
-	 * (block, offset), so raw id comparison IS TID order; no need to
-	 * decode both TIDs on every comparison. */
-	uint64_t id_a = cands[*(const uint32_t *)a].id;
-	uint64_t id_b = cands[*(const uint32_t *)b].id;
+	/* Without a read stream */
+	IndexFetchTableData *fetch;
 
-	if (id_a < id_b)
-		return -1;
-	if (id_a > id_b)
-		return 1;
-	return 0;
+	/* With a read stream, which starts at the first tuple to fetch */
+	ReadStream *stream;
+	PrismTuple *first;
+	bool		started;
+} PgRerank;
+
+static PgRerank *
+pg_rerank_create(
+		VsStorage *self, const float *query, Dimension dim, PrismStage *source)
+{
+	VsPgStorage *s		= PG_STORAGE(self);
+	PgRerank	*rerank = palloc0(sizeof(PgRerank));
+
+	Assert(s->rel != NULL && s->snapshot != NULL);
+	rerank->base.storage = self;
+	rerank->query		 = query;
+	rerank->source		 = source;
+	rerank->input = vec32_access(s->type_info, dim, CurrentMemoryContext);
+	return rerank;
+}
+
+static void
+pg_rerank_free(PgRerank *rerank)
+{
+	ExecDropSingleTupleTableSlot(rerank->slot);
+	if (rerank->input.buf != NULL)
+		pfree(rerank->input.buf);
+	pfree(rerank);
+}
+
+/* Compute the exact distance from the heap row in the slot. A row without
+ * a vector keeps its estimate. */
+static void
+set_exact_distance(PgRerank *rerank, PrismTuple *tuple)
+{
+	const VsPgStorage *s		  = PG_STORAGE(rerank->base.storage);
+	AttrNumber		   vec_attnum = s->index->rd_index->indkey.values[0];
+	bool			   isnull;
+	Datum			   val = slot_getattr(rerank->slot, vec_attnum, &isnull);
+
+	if (!isnull)
+	{
+		Vec32Ref qref = {.data = rerank->query, .dim = rerank->input.dim};
+		Vec32Ref vref = vec32_read(&rerank->input, val);
+
+		tuple->distance = vs_distance(qref, vref, s->metric);
+	}
+	tuple->error = 0.0f;
 }
 
 /*
- * pg_rerank - Rerank candidates with exact L2 distances.
- *
- * Fetches full-precision vectors from the heap table and computes
- * exact L2 distance for candidates with nonzero error. Candidates
- * are visited in TID block-number order to minimize buffer cache
- * thrash — sequential block access avoids re-pinning the same
- * buffer multiple times.
+ * Rerank through the table access method, for tables that are not heap.
  *
  * Rows are fetched under the scan's snapshot, following HOT chains the way
- * the executor's own heap fetch does. A candidate whose row is not visible is
+ * the executor's own heap fetch does. A tuple whose row is not visible is
  * left out: the executor would discard it anyway, so keeping it would only
- * take a top-k slot from a visible row. Its vector is never read either,
- * which matters because an aborted insert or a vacuumed delete may already
- * have made its TOAST chunks unreadable.
+ * take a place in the result from a visible row. Its vector is never read
+ * either, which matters because an aborted insert or a vacuumed delete may
+ * already have made its TOAST chunks unreadable.
  */
-static uint32_t
-pg_rerank(
-		VsStorage		 *self,
-		const float		 *query,
-		Dimension		  dim,
-		const PrismTuple *candidates,
-		uint32_t		  count,
-		uint32_t		  keep,
-		bool			  keep_ties,
-		uint32_t		 *out_indices,
-		Distance		 *out_distances)
+static VsRerank *
+pg_rerank_begin(
+		VsStorage *self, const float *query, Dimension dim, PrismStage *source)
 {
-	VsPgStorage *s = PG_STORAGE(self);
+	VsPgStorage *s		= PG_STORAGE(self);
+	PgRerank	*rerank = pg_rerank_create(self, query, dim, source);
 
-	if (s->rel == NULL || count == 0)
-		return 0;
-
-	AttrNumber vec_attnum = s->index->rd_index->indkey.values[0];
-
-	/*
-	 * Widening buffer for a vec16 heap column, allocated once per rerank
-	 * call -- rerank runs once per query over the whole candidate set, so this
-	 * is not a per-tuple allocation.
-	 */
-	Vec32Access input = vec32_access(s->type_info, dim, CurrentMemoryContext);
-
-	/* Sort by TID block order for sequential I/O */
-	uint32_t *order = palloc(count * sizeof(uint32_t));
-	for (uint32_t i = 0; i < count; i++)
-		order[i] = i;
-	qsort_arg(
-			order, count, sizeof(uint32_t), cmp_tid_order, (void *)candidates);
-
-	VsTopK topk;
-	vs_topk_init(&topk, keep);
-	topk.keep_ties = keep_ties;
-
-	Assert(s->snapshot != NULL);
-	TupleTableSlot *slot = table_slot_create(s->rel, NULL);
+	rerank->slot = table_slot_create(s->rel, NULL);
 #if PG_VERSION_NUM >= 190000
-	IndexFetchTableData *fetch = table_index_fetch_begin(s->rel, SO_NONE);
+	rerank->fetch = table_index_fetch_begin(s->rel, SO_NONE);
 #else
-	IndexFetchTableData *fetch = table_index_fetch_begin(s->rel);
+	rerank->fetch = table_index_fetch_begin(s->rel);
 #endif
+	return &rerank->base;
+}
 
-	for (uint32_t i = 0; i < count; i++)
+static PrismTuple *
+pg_rerank_next(VsRerank *base)
+{
+	PgRerank	*rerank = (PgRerank *)base;
+	VsPgStorage *s		= PG_STORAGE(base->storage);
+	PrismTuple	*tuple;
+
+	while ((tuple = prism_stage_take(rerank->source)) != NULL)
 	{
-		uint32_t idx = order[i];
+		if (tuple->error == 0.0f)
+			return tuple;
 
-		Distance d;
-		if (candidates[idx].error == 0.0f)
-		{
-			d = candidates[idx].distance;
-		}
-		else
-		{
-			ItemPointerData tid = prism_posting_decode_tid(candidates[idx].id);
-			bool			call_again = false;
-			bool			all_dead   = false;
-			if (!table_index_fetch_tuple(
-						fetch,
-						&tid,
-						s->snapshot,
-						slot,
-						&call_again,
-						&all_dead))
-				continue;
+		ItemPointerData tid		   = prism_posting_decode_tid(tuple->id);
+		bool			call_again = false;
+		bool			all_dead   = false;
 
-			bool  isnull;
-			Datum val = slot_getattr(slot, vec_attnum, &isnull);
-			if (!isnull)
-			{
-				Vec32Ref qref = {.data = query, .dim = dim};
-				Vec32Ref vref = vec32_read(&input, val);
-				d			  = vs_distance(qref, vref, s->metric);
-			}
-			else
-			{
-				d = candidates[idx].distance;
-			}
-			ExecClearTuple(slot);
-		}
+		if (!table_index_fetch_tuple(
+					rerank->fetch,
+					&tid,
+					s->snapshot,
+					rerank->slot,
+					&call_again,
+					&all_dead))
+			continue;
 
-		vs_topk_insert_unique(&topk, d, 0.0f, (uint64_t)idx);
+		set_exact_distance(rerank, tuple);
+		ExecClearTuple(rerank->slot);
+		return tuple;
 	}
+	return NULL;
+}
 
-	table_index_fetch_end(fetch);
-	ExecDropSingleTupleTableSlot(slot);
+static void
+pg_rerank_end(VsRerank *base)
+{
+	PgRerank *rerank = (PgRerank *)base;
 
-	PrismTuple *entries = palloc(topk.cand_count * sizeof(PrismTuple));
-	uint32_t	nresults;
-	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
-
-	if (keep_ties)
-		nresults = vs_topk_ties_at(entries, nresults, keep);
-
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		out_indices[i]	 = (uint32_t)entries[i].id;
-		out_distances[i] = entries[i].distance;
-	}
-
-	pfree(entries);
-	vs_topk_cleanup(&topk);
-	pfree(order);
-
-	return nresults;
+	table_index_fetch_end(rerank->fetch);
+	pg_rerank_free(rerank);
 }
 
 /* ----------------------------------------------------------------
  * Heap AM rerank with read_stream
  *
- * Uses PostgreSQL's read_stream API for batched async I/O when
- * fetching heap tuples for reranking. The stream callback yields
- * block numbers in candidate order, and each buffer is processed
- * directly as it arrives.
+ * PostgreSQL's read_stream API reads ahead, and combines the reads of
+ * neighboring blocks. The stream takes a tuple from the source whenever it
+ * wants another block, and hands it back together with the buffer.
  * ---------------------------------------------------------------- */
-
-typedef struct RerankStreamState
-{
-	const PrismTuple *candidates;
-	const uint32_t	 *order;
-	VsTopK			 *topk;
-	VsPgStorage		 *storage;
-	uint32_t		  count;
-	uint32_t		  pos;
-} RerankStreamState;
 
 static BlockNumber
 rerank_stream_cb(
 		ReadStream *stream, void *callback_private_data, void *per_buffer_data)
 {
-	RerankStreamState *st = callback_private_data;
+	PgRerank   *rerank = callback_private_data;
+	PrismTuple *tuple  = rerank->first;
 
-	while (st->pos < st->count)
-	{
-		uint32_t idx = st->order[st->pos++];
+	if (tuple != NULL)
+		rerank->first = NULL;
+	else
+		tuple = prism_stage_take(rerank->source);
 
-		/* Already exact — insert directly, no heap fetch */
-		if (st->candidates[idx].error == 0.0f)
-		{
-			vs_topk_insert_unique(
-					st->topk,
-					st->candidates[idx].distance,
-					0.0f,
-					(uint64_t)idx);
-			continue;
-		}
+	if (tuple == NULL)
+		return InvalidBlockNumber;
 
-		*(uint32_t *)per_buffer_data = idx;
-		ItemPointerData tid = prism_posting_decode_tid(st->candidates[idx].id);
-		return ItemPointerGetBlockNumber(&tid);
-	}
+	ItemPointerData tid = prism_posting_decode_tid(tuple->id);
 
-	return InvalidBlockNumber;
+	*(PrismTuple **)per_buffer_data = tuple;
+	return ItemPointerGetBlockNumber(&tid);
 }
 
-static uint32_t
-pg_rerank_readstream(
-		VsStorage		 *self,
-		const float		 *query,
-		Dimension		  dim,
-		const PrismTuple *candidates,
-		uint32_t		  count,
-		uint32_t		  keep,
-		bool			  keep_ties,
-		uint32_t		 *out_indices,
-		Distance		 *out_distances)
+static VsRerank *
+pg_rerank_stream_begin(
+		VsStorage *self, const float *query, Dimension dim, PrismStage *source)
 {
-	VsPgStorage *s = PG_STORAGE(self);
+	VsPgStorage *s		= PG_STORAGE(self);
+	PgRerank	*rerank = pg_rerank_create(self, query, dim, source);
 
-	if (s->rel == NULL || count == 0)
-		return 0;
-
-	AttrNumber vec_attnum = s->index->rd_index->indkey.values[0];
-
-	/* See pg_rerank: one widening buffer per call, not per candidate. */
-	Vec32Access input = vec32_access(s->type_info, dim, CurrentMemoryContext);
-
-	uint32_t *order = palloc(count * sizeof(uint32_t));
-	for (uint32_t i = 0; i < count; i++)
-		order[i] = i;
-	qsort_arg(
-			order, count, sizeof(uint32_t), cmp_tid_order, (void *)candidates);
-
-	VsTopK topk;
-	vs_topk_init(&topk, keep);
-	topk.keep_ties = keep_ties;
-
-	RerankStreamState state = {
-			.candidates = candidates,
-			.order		= order,
-			.topk		= &topk,
-			.storage	= s,
-			.count		= count,
-			.pos		= 0,
-	};
-
-	TupleTableSlot *slot = MakeSingleTupleTableSlot(
+	rerank->slot = MakeSingleTupleTableSlot(
 			RelationGetDescr(s->rel), &TTSOpsBufferHeapTuple);
-
-	ReadStream *stream = read_stream_begin_relation(
+	rerank->stream = read_stream_begin_relation(
 			READ_STREAM_DEFAULT,
 			NULL,
 			s->rel,
 			MAIN_FORKNUM,
 			rerank_stream_cb,
-			&state,
-			sizeof(uint32_t));
+			rerank,
+			sizeof(PrismTuple *));
+	return &rerank->base;
+}
+
+static PrismTuple *
+pg_rerank_stream_next(VsRerank *base)
+{
+	PgRerank	*rerank = (PgRerank *)base;
+	VsPgStorage *s		= PG_STORAGE(base->storage);
+
+	/* The stream can only return tuples that have a block to read, so it
+	 * starts after those that are exact already. */
+	if (!rerank->started)
+	{
+		PrismTuple *tuple = prism_stage_take(rerank->source);
+
+		if (tuple == NULL || tuple->error == 0.0f)
+			return tuple;
+		rerank->first	= tuple;
+		rerank->started = true;
+	}
 
 	void  *per_buffer_data;
 	Buffer buf;
 
 	while (BufferIsValid(
-			buf = read_stream_next_buffer(stream, &per_buffer_data)))
+			buf = read_stream_next_buffer(rerank->stream, &per_buffer_data)))
 	{
-		uint32_t		idx = *(uint32_t *)per_buffer_data;
-		ItemPointerData tid = prism_posting_decode_tid(candidates[idx].id);
+		PrismTuple	   *tuple = *(PrismTuple **)per_buffer_data;
+		ItemPointerData tid	  = prism_posting_decode_tid(tuple->id);
 
 		/* The executor's heap fetch, on the buffer the stream pinned: follow
 		 * the HOT chain under the scan's snapshot, holding the page lock for
-		 * the walk only. An invisible row is left out (see pg_rerank). */
-		HeapTupleData tuple;
+		 * the walk only. An invisible row is left out (see
+		 * pg_rerank_begin). */
+		HeapTupleData row;
 		bool		  all_dead;
+
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		bool found = heap_hot_search_buffer(
-				&tid, s->rel, buf, s->snapshot, &tuple, &all_dead, true);
+				&tid, s->rel, buf, s->snapshot, &row, &all_dead, true);
 		LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 
-		if (!found)
+		if (found)
 		{
-			ReleaseBuffer(buf);
-			continue;
+			ExecStoreBufferHeapTuple(&row, rerank->slot, buf);
+			set_exact_distance(rerank, tuple);
+			ExecClearTuple(rerank->slot);
 		}
-
-		Distance d = candidates[idx].distance;
-		ExecStoreBufferHeapTuple(&tuple, slot, buf);
-
-		bool  isnull;
-		Datum val = slot_getattr(slot, vec_attnum, &isnull);
-		if (!isnull)
-		{
-			Vec32Ref qref = {.data = query, .dim = dim};
-			Vec32Ref vref = vec32_read(&input, val);
-			d			  = vs_distance(qref, vref, s->metric);
-		}
-		ExecClearTuple(slot);
-
-		vs_topk_insert_unique(&topk, d, 0.0f, (uint64_t)idx);
 		ReleaseBuffer(buf);
+		if (found)
+			return tuple;
 	}
+	return NULL;
+}
 
-	read_stream_end(stream);
-	ExecDropSingleTupleTableSlot(slot);
+static void
+pg_rerank_stream_end(VsRerank *base)
+{
+	PgRerank *rerank = (PgRerank *)base;
 
-	PrismTuple *entries = palloc(topk.cand_count * sizeof(PrismTuple));
-	uint32_t	nresults;
-	vs_topk_extract_sorted_unique(&topk, entries, &nresults);
-
-	if (keep_ties)
-		nresults = vs_topk_ties_at(entries, nresults, keep);
-
-	for (uint32_t i = 0; i < nresults; i++)
-	{
-		out_indices[i]	 = (uint32_t)entries[i].id;
-		out_distances[i] = entries[i].distance;
-	}
-
-	pfree(entries);
-	vs_topk_cleanup(&topk);
-	pfree(order);
-
-	return nresults;
+	/* This also releases the buffers that were read ahead. */
+	read_stream_end(rerank->stream);
+	pg_rerank_free(rerank);
 }
 
 /* ----------------------------------------------------------------
@@ -714,7 +643,10 @@ static const VsStorageOps pg_storage_ops = {
 		.new_page		= pg_new_page,
 		.commit_page	= pg_commit_page,
 		.extend			= pg_extend,
-		.rerank			= pg_rerank,
+		.rerank_by_id	= true,
+		.rerank_begin	= pg_rerank_begin,
+		.rerank_next	= pg_rerank_next,
+		.rerank_end		= pg_rerank_end,
 };
 
 /*
@@ -751,7 +683,10 @@ static const VsStorageOps pg_storage_readstream_ops = {
 		.new_page		= pg_new_page,
 		.commit_page	= pg_commit_page,
 		.extend			= pg_extend,
-		.rerank			= pg_rerank_readstream,
+		.rerank_by_id	= true,
+		.rerank_begin	= pg_rerank_stream_begin,
+		.rerank_next	= pg_rerank_stream_next,
+		.rerank_end		= pg_rerank_stream_end,
 };
 
 /* Inspection: the standard ops with the cache-bypassing read. */
@@ -764,7 +699,6 @@ static const VsStorageOps pg_storage_inspect_ops = {
 		.new_page		= pg_new_page,
 		.commit_page	= pg_commit_page,
 		.extend			= pg_extend,
-		.rerank			= NULL,
 };
 
 void

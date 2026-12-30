@@ -2641,28 +2641,19 @@ TEST(bindings_query_above_default_limits)
 	vs_handle_destroy(handle);
 }
 
-TEST(storage_rerank_clamps_tied_survivors)
+/* An index over rows of which the first `nclose` are at the given offsets
+ * along one axis, and the others far away. */
+static PrismIndex *
+build_close_rows(
+		const float *offsets, uint32_t nclose, uint32_t nvecs, uint32_t dim)
 {
-	/* The rerank admits candidates against a threshold that only
-	 * settles as better exact distances arrive, so ties at the
-	 * keep-th distance can all survive extraction. The storage op
-	 * must still return at most the keep results its callers sized
-	 * their buffers for. */
-	uint32_t dim = 8, nvecs = 1000, keep = 2;
-	float	*vecs = make_vectors(nvecs, dim, 23);
+	float *vecs = make_vectors(nvecs, dim, 23);
 
-	/* Squared L2 from the zero query: 1, 2.25, 2.25 (tie), 9. Only
-	 * these four become candidates; the rest just feeds the build.
-	 *
-	 * Best first, so that by the time the second tied row arrives the
-	 * threshold already sits at its distance. Admitting it is then the
-	 * behaviour under test, rather than something the arrival order
-	 * would have allowed anyway. */
-	memset(vecs, 0, 4 * dim * sizeof(float));
-	vecs[0 * dim] = 1.0f;
-	vecs[1 * dim] = 1.5f;
-	vecs[2 * dim] = 1.5f;
-	vecs[3 * dim] = 3.0f;
+	memset(vecs, 0, (size_t)nclose * dim * sizeof(float));
+	for (uint32_t i = 0; i < nclose; i++)
+		vecs[(size_t)i * dim] = offsets[i];
+	for (uint32_t i = nclose; i < nvecs; i++)
+		vecs[(size_t)i * dim] += 100.0f;
 
 	PrismIndexConfig config = {
 			.nlist		   = 10,
@@ -2671,194 +2662,149 @@ TEST(storage_rerank_clamps_tied_survivors)
 			.encode_rabitq = true,
 			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
 	};
-	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
-	ASSERT_NOT_NULL(idx, "build should succeed");
-
-	float query[8] = {0};
-
-	/* The non-zero error makes the rerank recompute exact distances
-	 * from the stored vectors. */
-	uint32_t   ncand = 4;
-	PrismTuple candidates[4];
-	for (uint32_t i = 0; i < ncand; i++)
-		candidates[i] = (PrismTuple){
-				.distance = 0.0f,
-				.error	  = 1.0f,
-				.id		  = (uint64_t)i << 16,
-		};
-
-	/* Headroom beyond keep, so an overrun fails the assert below
-	 * instead of corrupting the test's stack. */
-	uint32_t order[8];
-	Distance dists[8];
-	uint32_t n = vs_storage_rerank(
-			idx->base.posting_storage,
-			query,
-			dim,
-			candidates,
-			ncand,
-			keep,
-			false,
-			order,
-			dists);
-
-	ASSERT_EQ(n, keep, "ties at the keep-th distance are clamped");
-	ASSERT_TRUE(dists[0] == 1.0f, "best exact distance first");
-	ASSERT_TRUE(dists[1] == 2.25f, "one of the tied pair second");
-
-	/* Under keep_ties the pair straddling the keep-th distance comes
-	 * back whole, so a caller sorting on another column sees both. */
-	n = vs_storage_rerank(
-			idx->base.posting_storage,
-			query,
-			dim,
-			candidates,
-			ncand,
-			keep,
-			true,
-			order,
-			dists);
-
-	ASSERT_EQ(3, n, "keep_ties returns the run straddling keep");
-	ASSERT_TRUE(dists[0] == 1.0f, "best exact distance still first");
-	ASSERT_TRUE(dists[1] == 2.25f, "both tied rows follow it");
-	ASSERT_TRUE(dists[2] == 2.25f, "both tied rows follow it");
-
-	prism_index_destroy(idx);
+	return build_from_array(vecs, nvecs, dim, &config);
 }
 
-TEST(storage_rerank_grows_tied_scratch)
+TEST(storage_rerank_computes_exact_distances)
 {
-	/* With more threshold survivors than the preallocated extraction
-	 * buffer holds, the rerank must grow its scratch before writing
-	 * the survivors, and still cap the returned count at keep. */
-	uint32_t dim = 8, nvecs = 1000, nties = 257, keep = 257;
-	uint32_t ncand = nties + 2;
-	float	*vecs  = make_vectors(nvecs, dim, 29);
-
-	/* vid 0 is worst, vids 1..nties tie, the last vid is best. */
-	memset(vecs, 0, (size_t)ncand * dim * sizeof(float));
-	vecs[0 * dim] = 3.0f;
-	for (uint32_t i = 1; i <= nties; i++)
-		vecs[i * dim] = 1.5f;
-	vecs[(size_t)(ncand - 1) * dim] = 1.0f;
-
-	PrismIndexConfig config = {
-			.nlist		   = 10,
-			.metric		   = DISTANCE_L2,
-			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
-			.encode_rabitq = true,
-			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
-	};
-	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	uint32_t	dim		  = 8;
+	const float offsets[] = {1.0f, 1.5f, 3.0f};
+	PrismIndex *idx		  = build_close_rows(offsets, 3, 1000, dim);
 	ASSERT_NOT_NULL(idx, "build should succeed");
 
-	float query[8] = {0};
-
-	/* Worst first, ties, then best, so every tie is admitted. */
-	PrismTuple *candidates = vs_alloc((size_t)ncand * sizeof(PrismTuple));
-	for (uint32_t i = 0; i < ncand; i++)
-		candidates[i] = (PrismTuple){
-				.distance = 0.0f,
+	float	   query[8] = {0};
+	PrismTuple tuples[3];
+	for (uint32_t i = 0; i < 3; i++)
+		tuples[i] = (PrismTuple){
+				.distance = 50.0f,
 				.error	  = 1.0f,
 				.id		  = (uint64_t)i << 16,
+				.src	  = i + 7,
 		};
+	/* An error of zero says that the distance is exact already. */
+	tuples[1].error = 0.0f;
 
-	uint32_t *order = vs_alloc((size_t)(keep + 8) * sizeof(uint32_t));
-	Distance *dists = vs_alloc((size_t)(keep + 8) * sizeof(Distance));
-	uint32_t  n		= vs_storage_rerank(
-			 idx->base.posting_storage,
-			 query,
-			 dim,
-			 candidates,
-			 ncand,
-			 keep,
-			 false,
-			 order,
-			 dists);
+	VsMemCtx		  memctx = vs_memctx_create(NULL, "rerank test");
+	PrismShortlisting shortlisting;
+	prism_shortlisting_init(&shortlisting, memctx);
+	prism_shortlisting_begin(
+			&shortlisting, tuples, 3, 0, PRISM_SHORTLIST_BY_ID);
 
-	ASSERT_EQ(n, keep, "grown extraction still caps at keep");
-	ASSERT_TRUE(dists[0] == 1.0f, "best exact distance first");
-	ASSERT_TRUE(dists[1] == 2.25f, "ties follow the best");
-	ASSERT_TRUE(dists[keep - 1] == 2.25f, "ties fill the tail");
+	VsRerank *rerank = vs_storage_rerank_begin(
+			idx->base.posting_storage, query, dim, &shortlisting.base);
+	const PrismTuple *tuple;
+	uint32_t		  n = 0;
 
-	/* The arena gives ASan no redzones, so an overflowing write into
-	 * the old scratch would pass silently: check the growth itself. */
-	ArrayPageStorage *aps = (ArrayPageStorage *)idx->base.posting_storage;
-	ASSERT_TRUE(aps->rerank_cap >= ncand, "scratch grew past its default");
-
-	prism_index_destroy(idx);
-}
-
-/* A rerank that ignores keep and returns extra survivors, standing in
- * for any storage whose extraction keeps ties past the k-th distance. */
-static uint32_t
-stub_rerank_returns_extra(
-		VsStorage		 *self,
-		const float		 *query,
-		Dimension		  dim,
-		const PrismTuple *candidates,
-		uint32_t		  count,
-		uint32_t		  keep,
-		bool			  keep_ties,
-		uint32_t		 *out_indices,
-		Distance		 *out_distances)
-{
-	uint32_t n = keep + 3 < count ? keep + 3 : count;
-
-	(void)self;
-	(void)query;
-	(void)dim;
-	(void)candidates;
-	(void)keep_ties;
-	for (uint32_t i = 0; i < n; i++)
+	while ((tuple = vs_storage_rerank_next(rerank)) != NULL)
 	{
-		out_indices[i]	 = i;
-		out_distances[i] = (Distance)i;
+		uint32_t vid	  = (uint32_t)(tuple->id >> 16);
+		Distance expected = vid == 1 ? 50.0f : offsets[vid] * offsets[vid];
+
+		ASSERT_TRUE(tuple->distance == expected, "at its exact distance");
+		ASSERT_TRUE(tuple->error == 0.0f, "with no error");
+		ASSERT_EQ(vid + 7, tuple->src, "and what else it carried");
+		n++;
 	}
-	return n;
+	ASSERT_EQ(3, n, "every tuple comes");
+	vs_storage_rerank_end(rerank);
+
+	vs_memctx_delete(memctx);
+	prism_index_destroy(idx);
 }
 
-TEST(query_path_clamps_overlong_rerank)
+TEST(result_is_cut_at_k_unless_ties_are_kept)
 {
-	/* Whatever a storage rerank returns, the shared query path must
-	 * cap the result count: its consumers size buffers to k. */
-	uint32_t dim = 8, nvecs = 1000, k = 5, nprobe = 10;
-	float	*vecs = make_vectors(nvecs, dim, 31);
-
-	PrismIndexConfig config = {
-			.nlist		   = 10,
-			.metric		   = DISTANCE_L2,
-			.centroid_fmt  = PRISM_CENTROID_FMT_RABITQ,
-			.encode_rabitq = true,
-			.posting_fmt   = PRISM_POSTING_FMT_PAGES,
-	};
-	PrismIndex *idx = build_from_array(vecs, nvecs, dim, &config);
+	/* The second and third row are equally far from the query, so a
+	 * result of two has to leave one of them out. */
+	uint32_t	k = 2, nprobe = 10;
+	const float offsets[] = {1.0f, 1.5f, 1.5f, 3.0f};
+	PrismIndex *idx		  = build_close_rows(offsets, 4, 1000, 8);
 	ASSERT_NOT_NULL(idx, "build should succeed");
 
-	VsStorageOps stub_ops = *idx->base.posting_storage->ops;
+	float			query[8] = {0};
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nprobe);
 
-	stub_ops.rerank				   = stub_rerank_returns_extra;
-	idx->base.posting_storage->ops = &stub_ops;
-
-	PrismQueryCtx *qctx = prism_query_ctx_create(idx, k, nprobe);
-	ASSERT_NOT_NULL(qctx, "query ctx should succeed");
-
-	/* Headroom, so a missing clamp fails the assert below instead of
-	 * corrupting the test's stack. */
-	uint32_t result_ids[16];
-	uint32_t count = prism_query_exec(
-			qctx,
-			vecs,
+	uint32_t n = prism_query_execute(
+			&qs,
+			query,
 			k,
 			nprobe,
 			VS_DISTANCE_MODE_ASYMMETRIC,
 			true,
-			result_ids);
+			false,
+			NULL);
 
-	ASSERT_EQ(count, k, "a rerank surplus is clamped to k");
+	ASSERT_EQ(k, n, "the result is cut at k");
+	ASSERT_FLOAT_EQ(1.0f, qs.result_dists[0], 1e-5f, "the nearest row first");
+	ASSERT_FLOAT_EQ(2.25f, qs.result_dists[1], 1e-5f, "then one of the tied");
 
-	prism_query_ctx_destroy(qctx);
+	n = prism_query_execute(
+			&qs,
+			query,
+			k,
+			nprobe,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			true,
+			NULL);
+
+	ASSERT_EQ(3, n, "both tied rows come when ties are kept");
+	ASSERT_FLOAT_EQ(1.0f, qs.result_dists[0], 1e-5f, "after the nearest");
+	ASSERT_FLOAT_EQ(2.25f, qs.result_dists[1], 1e-5f, "at the same distance");
+	ASSERT_FLOAT_EQ(2.25f, qs.result_dists[2], 1e-5f, "at the same distance");
+
+	prism_query_state_cleanup(&qs);
+	prism_index_destroy(idx);
+}
+
+TEST(result_holds_a_tied_run_much_longer_than_k)
+{
+	/* One row is nearest and all the others that are close tie. */
+	enum
+	{
+		NTIES = 700
+	};
+
+	uint32_t k = 5, nprobe = 10;
+	float	 offsets[NTIES + 1];
+
+	offsets[0] = 1.0f;
+	for (uint32_t i = 1; i <= NTIES; i++)
+		offsets[i] = 1.5f;
+
+	PrismIndex *idx = build_close_rows(offsets, NTIES + 1, 1000, 8);
+	ASSERT_NOT_NULL(idx, "build should succeed");
+
+	float			query[8] = {0};
+	PrismQueryState qs;
+	prism_query_state_init(&qs, &idx->base, k, nprobe);
+
+	prism_query_set_rerank_pool(-1);
+	uint32_t n = prism_query_execute(
+			&qs,
+			query,
+			k,
+			nprobe,
+			VS_DISTANCE_MODE_ASYMMETRIC,
+			true,
+			true,
+			NULL);
+	prism_query_set_rerank_pool(0);
+
+	ASSERT_EQ(NTIES + 1, n, "the whole run comes");
+	ASSERT_FLOAT_EQ(1.0f, qs.result_dists[0], 1e-5f, "after the nearest row");
+	for (uint32_t i = 1; i < n; i++)
+	{
+		ASSERT_FLOAT_EQ(2.25f, qs.result_dists[i], 1e-5f, "at one distance");
+		if (i > 1)
+			ASSERT_TRUE(
+					qs.candidates[qs.result_order[i - 1]].id <
+							qs.candidates[qs.result_order[i]].id,
+					"in the order of ids");
+	}
+
+	prism_query_state_cleanup(&qs);
 	prism_index_destroy(idx);
 }
 

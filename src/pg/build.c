@@ -1167,7 +1167,7 @@ prism_build(Relation heap, Relation index, struct IndexInfo *index_info)
 	 * PostgreSQL stores 0 there, keeping the expression tree in indexprs
 	 * instead. attnum 0 reads tts_values[-1] and hands the garbage to
 	 * pg_detoast_datum, which segfaults the backend (measured: the crash is
-	 * in pg_rerank_readstream, not theoretical).
+	 * in pg_rerank_stream_next, not theoretical).
 	 *
 	 * Supporting them means doing at rerank time what the build already does
 	 * -- evaluating the index expression over the fetched tuple -- which
