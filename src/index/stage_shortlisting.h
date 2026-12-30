@@ -14,18 +14,17 @@
 #ifndef PRISM_STAGE_SHORTLISTING_H
 #define PRISM_STAGE_SHORTLISTING_H
 
-#include "core/memory.h"
 #include "index/candidate_store.h"
 #include "index/stage.h"
 
 typedef struct PrismShortlisting
 {
-	PrismStage			 base;
-	PrismCandidateStore *store;
+	PrismStage base;
 
-	/* How many tuples to return, or 0 for all of them */
-	uint32_t pool;
-	bool	 sorted;
+	PrismCandidateStore *store;
+	uint32_t			 pool;
+	bool				 grow_pool;
+	bool				 sorted;
 
 	/* The shortlist, made by the first take */
 	bool			  selected;
@@ -34,21 +33,20 @@ typedef struct PrismShortlisting
 	uint32_t		  next;
 } PrismShortlisting;
 
-void prism_shortlisting_init(PrismShortlisting *shortlisting, VsMemCtx memctx);
-
 /*
- * Start a query with the tuples that its search scored. The stage returns
- * the `pool` nearest of them, or all when pool is 0. They come nearest
- * first when `sorted` is set, and otherwise in no particular order.
+ * Set up a stage that returns the `pool` nearest tuples of the store, or
+ * all of them when pool is 0. With grow_pool, a search that considered many
+ * tuples gets a larger pool. The tuples come nearest first when `sorted` is
+ * set, and otherwise in no particular order.
  *
- * The stage borrows the array and reorders it. The caller must not free it
- * before it has reset the stage.
+ * The store has to be filled before the first take. The stage does not own
+ * it, and the caller resets it after the query.
  */
-void prism_shortlisting_begin(
-		PrismShortlisting *shortlisting,
-		PrismTuple		  *scored,
-		uint32_t		   nscored,
-		uint32_t		   pool,
-		bool			   sorted);
+void prism_shortlisting_init(
+		PrismShortlisting	*shortlisting,
+		PrismCandidateStore *store,
+		uint32_t			 pool,
+		bool				 grow_pool,
+		bool				 sorted);
 
 #endif /* PRISM_STAGE_SHORTLISTING_H */

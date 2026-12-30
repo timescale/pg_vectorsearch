@@ -110,10 +110,15 @@ typedef struct PrismQueryState
 	PrismCentroidScratch *centroid_scratch;
 	VsTopK				  topk;
 	PrismPostingScan	  pscan;
-	PrismShortlisting	  shortlisting;
+	PrismCandidateStore	 *store;
 	PrismTuple			 *candidates;
 	uint32_t			  cand_cap;
 	uint32_t			  ncandidates;
+
+	/* The chain of stages that the scored tuples go through. Begin builds
+	 * it. */
+	PrismStage		 *chain; /* the last one */
+	PrismShortlisting shortlisting;
 
 	/* What begin set up for the search, which runs on the first pull */
 	uint32_t		 k;
