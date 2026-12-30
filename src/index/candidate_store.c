@@ -160,11 +160,12 @@ array_reset(PrismCandidateStore *base)
 {
 	ArrayCandidateStore *store = (ArrayCandidateStore *)base;
 
-	store->tuples	 = NULL;
-	store->ntuples	 = 0;
-	store->next		 = 0;
-	store->nslots	 = 0;
-	store->nreturned = 0;
+	base->nconsidered = 0;
+	store->tuples	  = NULL;
+	store->ntuples	  = 0;
+	store->next		  = 0;
+	store->nslots	  = 0;
+	store->nreturned  = 0;
 }
 
 static const PrismCandidateStoreOps array_store_ops = {

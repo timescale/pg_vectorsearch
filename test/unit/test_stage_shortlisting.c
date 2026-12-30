@@ -15,21 +15,37 @@ TEST_MEMCTX_FIXTURE();
 
 typedef struct Rig
 {
-	VsMemCtx		  memctx;
-	PrismShortlisting shortlisting;
+	VsMemCtx			 memctx;
+	PrismCandidateStore *store;
+	PrismShortlisting	 shortlisting;
 } Rig;
 
 static void
 rig_open(Rig *r)
 {
 	r->memctx = vs_memctx_create(NULL, "shortlisting test");
-	prism_shortlisting_init(&r->shortlisting, r->memctx);
+	r->store  = prism_candidate_store_create(r->memctx);
 }
 
 static void
 rig_close(Rig *r)
 {
 	vs_memctx_delete(r->memctx);
+}
+
+/* Start a query over the given tuples. */
+static void
+rig_begin(
+		Rig		   *r,
+		PrismTuple *tuples,
+		uint32_t	ntuples,
+		uint32_t	pool,
+		bool		sorted)
+{
+	prism_candidate_store_reset(r->store);
+	prism_candidate_store_put(r->store, tuples, ntuples);
+	prism_shortlisting_init(&r->shortlisting, r->store, pool, false, sorted);
+	prism_stage_begin(&r->shortlisting.base);
 }
 
 static PrismTuple
@@ -84,7 +100,7 @@ TEST(shortlisting_returns_the_nearest_tuples)
 	uint64_t ids[8];
 
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 5, 3, true);
+	rig_begin(&r, tuples, 5, 3, true);
 
 	ASSERT_EQ(3, take_ids(&r.shortlisting.base, ids, 8), "three tuples");
 	ASSERT_EQ(2, ids[0], "the nearest");
@@ -106,7 +122,7 @@ TEST(shortlisting_returns_a_replica_once_at_its_nearest)
 	const PrismTuple *tuple;
 
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 3, 0, true);
+	rig_begin(&r, tuples, 3, 0, true);
 
 	tuple = prism_stage_take(&r.shortlisting.base);
 	ASSERT_NOT_NULL(tuple, "a tuple");
@@ -135,7 +151,7 @@ TEST(shortlisting_unordered_returns_the_nearest_unique_tuples)
 	uint64_t ids[8];
 
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 6, 3, false);
+	rig_begin(&r, tuples, 6, 3, false);
 
 	ASSERT_EQ(
 			3, take_ids(&r.shortlisting.base, ids, 8), "as many as the pool");
@@ -153,7 +169,7 @@ TEST(shortlisting_pool_of_zero_returns_everything)
 
 	ascending(tuples, 50);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 50, 0, true);
+	rig_begin(&r, tuples, 50, 0, true);
 
 	ASSERT_EQ(50, take_ids(&r.shortlisting.base, ids, 50), "all of them");
 	rig_close(&r);
@@ -164,15 +180,13 @@ TEST(shortlisting_returns_nothing_without_tuples)
 	Rig r;
 
 	rig_open(&r);
-	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "before a query");
-
-	prism_shortlisting_begin(&r.shortlisting, NULL, 0, 10, true);
+	rig_begin(&r, NULL, 0, 10, true);
 	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "nothing scored");
 	rig_close(&r);
 }
 
 /* A query that stopped early leaves nothing behind. */
-TEST(shortlisting_begin_starts_over)
+TEST(shortlisting_starts_over_with_a_new_query)
 {
 	Rig		   r;
 	PrismTuple first[20];
@@ -182,28 +196,54 @@ TEST(shortlisting_begin_starts_over)
 	ascending(first, 20);
 	ascending(second, 4);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, first, 20, 10, true);
+	rig_begin(&r, first, 20, 10, true);
 	prism_stage_take(&r.shortlisting.base);
 	prism_stage_take(&r.shortlisting.base);
 
-	prism_shortlisting_begin(&r.shortlisting, second, 4, 10, true);
+	rig_begin(&r, second, 4, 10, true);
 	ASSERT_EQ(4, take_ids(&r.shortlisting.base, ids, 20), "the new tuples");
 	for (uint32_t i = 0; i < 4; i++)
 		ASSERT_EQ(i + 1, ids[i], "ids the last query gave come again");
 	rig_close(&r);
 }
 
-TEST(shortlisting_reset_empties_it)
+/* The stage begins before there is anything to select from. */
+TEST(shortlisting_selects_on_the_first_take)
 {
 	Rig		   r;
 	PrismTuple tuples[20];
+	uint64_t   ids[20];
 
 	ascending(tuples, 20);
 	rig_open(&r);
-	prism_shortlisting_begin(&r.shortlisting, tuples, 20, 10, true);
-	prism_stage_take(&r.shortlisting.base);
+	prism_shortlisting_init(&r.shortlisting, r.store, 3, false, true);
+	prism_stage_begin(&r.shortlisting.base);
+	prism_candidate_store_put(r.store, tuples, 20);
 
-	prism_stage_reset(&r.shortlisting.base);
-	ASSERT_NULL(prism_stage_take(&r.shortlisting.base), "it is empty");
+	ASSERT_EQ(3, take_ids(&r.shortlisting.base, ids, 20), "three tuples");
+	ASSERT_EQ(1, ids[0], "from the nearest");
 	rig_close(&r);
+}
+
+TEST(shortlisting_pool_grows_with_the_tuples_considered)
+{
+	PrismTuple tuples[20];
+	uint64_t   ids[20];
+
+	for (int grow = 0; grow <= 1; grow++)
+	{
+		Rig r;
+
+		ascending(tuples, 20);
+		rig_open(&r);
+		prism_candidate_store_put(r.store, tuples, 20);
+		r.store->nconsidered = 80;
+		prism_shortlisting_init(&r.shortlisting, r.store, 3, grow, true);
+		prism_stage_begin(&r.shortlisting.base);
+		ASSERT_EQ(
+				grow ? 10 : 3,
+				take_ids(&r.shortlisting.base, ids, 20),
+				"an eighth of those considered, if it may grow");
+		rig_close(&r);
+	}
 }

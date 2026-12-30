@@ -109,7 +109,7 @@ prism_query_state_init(
 	/* Top-K */
 	vs_topk_init(&qs->topk, max_k);
 
-	prism_shortlisting_init(&qs->shortlisting, qs->memctx);
+	qs->store = prism_candidate_store_create(qs->memctx);
 
 	/* Candidate extraction buffer */
 	qs->cand_cap   = max_k * PRISM_QUERY_CAND_PER_K;
@@ -669,12 +669,13 @@ scan_clusters(
 }
 
 /*
- * Shortlist the scored tuples and copy the result, at most `pool` tuples,
- * into the candidate buffer. A pool of 0 keeps them all.
+ * Send the scored tuples through the chain, and copy those that it returns
+ * into the candidate buffer.
  */
 static uint32_t
-take_candidates(PrismQueryState *qs, uint32_t pool)
+take_candidates(PrismQueryState *qs)
 {
+	uint32_t	nconsidered = qs->topk.cand_count;
 	uint32_t	nscored;
 	PrismTuple *scored = vs_topk_survivors(&qs->topk, &nscored);
 
@@ -700,13 +701,14 @@ take_candidates(PrismQueryState *qs, uint32_t pool)
 		vs_memctx_switch(caller_ctx);
 	}
 
-	prism_shortlisting_begin(
-			&qs->shortlisting, scored, nscored, pool, !qs->can_rerank);
+	prism_candidate_store_put(qs->store, scored, nscored);
+	qs->store->nconsidered = nconsidered;
 
 	uint32_t		  ncands = 0;
 	const PrismTuple *tuple;
 
-	while ((tuple = prism_stage_take(&qs->shortlisting.base)) != NULL)
+	prism_stage_begin(qs->chain);
+	while ((tuple = prism_stage_take(qs->chain)) != NULL)
 		qs->candidates[ncands++] = *tuple;
 	qs->ncandidates = ncands;
 	return ncands;
@@ -789,7 +791,7 @@ prism_query_set_rerank_pool(int32_t n)
  * scan -- as far as that can be known without running the scan.
  *
  * A return of 0 means the pool is uncapped: it is the value
- * prism_shortlisting_begin reads as "keep every survivor", so 0 is
+ * prism_shortlisting_init reads as "keep every survivor", so 0 is
  * the widest possible pool and not the narrowest. Callers that price the
  * pool have to special-case it.
  *
@@ -885,32 +887,7 @@ run_search(PrismQueryState *qs, uint32_t *ntuples)
 			&qs->topk,
 			stats);
 
-	/* Rerank-pool cap: the first `pool` candidates by approximate
-	 * distance are the most promising; see prism_query_set_rerank_pool.
-	 * Shortlisting then selects that many instead of sorting an unbounded
-	 * survivor set.
-	 *
-	 * The automatic cap also scales with the candidate-buffer
-	 * population, which directly measures estimate noise: accurate
-	 * estimates keep the threshold at the nprobe-scaled floor above,
-	 * while noisy estimates (low dimension, wide norm spread) flood
-	 * the buffer -- and then ranking into just that floor is
-	 * meaningless, silently capping recall well below what the probed
-	 * clusters contain. 1/8th of the buffer restores the recall
-	 * ceiling at a rerank cost proportionate to the observed noise. */
-	uint32_t pool = prism_query_rerank_pool_estimate(k, nprobe);
-
-	/*
-	 * The noise term needs the candidate population, which exists only now
-	 * that the clusters have been scanned -- so it cannot be part of the
-	 * shared estimate the planner uses.
-	 */
-	if (g_rerank_pool == 0 && pool < qs->topk.cand_count / 8)
-		pool = qs->topk.cand_count / 8;
-	if (pool > 0 && pool < k)
-		pool = k;
-
-	*ntuples = take_candidates(qs, pool);
+	*ntuples = take_candidates(qs);
 
 	uint64_t t2 = prism_query_now_ns();
 
@@ -1016,6 +993,25 @@ search_if_needed(PrismQueryState *qs)
 	rank_candidates(qs, scored, ntuples);
 }
 
+/*
+ * Build the chain of stages for a query. For now it has only one, which
+ * picks the tuples that are worth reranking.
+ */
+static void
+build_stage_chain(PrismQueryState *qs)
+{
+	/* The automatic pool grows with the noise of the estimates. A pool that
+	 * the user has set does not. Without a rerank the tuples are the
+	 * result, so they have to come in order. */
+	prism_shortlisting_init(
+			&qs->shortlisting,
+			qs->store,
+			prism_query_rerank_pool_estimate(qs->k, qs->nprobe),
+			g_rerank_pool == 0,
+			!qs->can_rerank);
+	qs->chain = &qs->shortlisting.base;
+}
+
 void
 prism_query_begin(
 		PrismQueryState *qs,
@@ -1032,9 +1028,9 @@ prism_query_begin(
 	if (nprobe > qs->max_nprobe)
 		nprobe = qs->max_nprobe;
 
-	/* Shortlisting borrows the buffer of qs->topk, which the next search
+	/* The store borrows the buffer of qs->topk, which the next search
 	 * reuses and may free. */
-	prism_stage_reset(&qs->shortlisting.base);
+	prism_candidate_store_reset(qs->store);
 
 	/* The query is copied, because the caller's may be gone by the first
 	 * pull. */
@@ -1061,6 +1057,8 @@ prism_query_begin(
 	qs->ncandidates	 = 0;
 	qs->nresults	 = 0;
 	qs->next_result	 = 0;
+
+	build_stage_chain(qs);
 }
 
 bool
@@ -1081,7 +1079,7 @@ prism_query_next(PrismQueryState *qs, PrismQueryRow *row)
 void
 prism_query_end(PrismQueryState *qs)
 {
-	prism_stage_reset(&qs->shortlisting.base);
+	prism_candidate_store_reset(qs->store);
 	qs->nresults	= 0;
 	qs->next_result = 0;
 	qs->searched	= true;

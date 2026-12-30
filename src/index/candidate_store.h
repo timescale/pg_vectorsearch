@@ -57,6 +57,12 @@ typedef struct PrismCandidateStoreOps
 struct PrismCandidateStore
 {
 	const PrismCandidateStoreOps *ops;
+
+	/*
+	 * How many tuples the search considered, which can be more than it put
+	 * here. The noisier the estimated distances are, the more there are.
+	 */
+	uint32_t nconsidered;
 };
 
 /* Make an empty store in memctx, which also owns the memory it needs. */

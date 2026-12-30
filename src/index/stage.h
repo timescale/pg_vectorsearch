@@ -8,6 +8,10 @@
  * on the tuples that pass through it. One stage can, for example, pick the
  * tuples worth looking at, and the next compute their exact distances.
  *
+ * The chain is built when a query starts. The init function of a stage
+ * takes the settings of that stage. From then on, every stage is used
+ * through the functions below, whatever kind of stage it is.
+ *
  * Tuples are pulled through the chain one at a time. Whoever wants a tuple
  * asks the last stage, and a stage asks the one below it when it needs
  * more to work on. Since every stage has the same interface, a stage does
@@ -23,14 +27,14 @@ typedef struct PrismStage PrismStage;
 
 typedef struct PrismStageOps
 {
+	/* Get ready to return tuples from the start. */
+	void (*begin)(PrismStage *stage);
+
 	/*
 	 * Return the next tuple, or NULL when there are no more. The tuple is
 	 * valid until the next call on the stage.
 	 */
 	const PrismTuple *(*take)(PrismStage *stage);
-
-	/* Drop all tuples, so that the stage can be used for a new query. */
-	void (*reset)(PrismStage *stage);
 } PrismStageOps;
 
 /* The first member of every stage's own struct. */
@@ -39,16 +43,16 @@ struct PrismStage
 	const PrismStageOps *ops;
 };
 
+static inline void
+prism_stage_begin(PrismStage *stage)
+{
+	stage->ops->begin(stage);
+}
+
 static inline const PrismTuple *
 prism_stage_take(PrismStage *stage)
 {
 	return stage->ops->take(stage);
-}
-
-static inline void
-prism_stage_reset(PrismStage *stage)
-{
-	stage->ops->reset(stage);
 }
 
 #endif /* PRISM_STAGE_H */
